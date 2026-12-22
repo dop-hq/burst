@@ -1,0 +1,18 @@
+/* widen the content area: Mermaid scales a diagram up to the column width, and wide tables and the API page need the room */
+.md-grid {
+  max-width: 1440px;
+}
+
+/* the claim beside the site name in the header; the README carries the same line */
+.md-header__topic:first-child .md-ellipsis::after {
+  content: "Local speed when idle; cloud capacity on demand, under a hard budget.";
+  margin-left: 0.8rem;
+  font-weight: 400;
+  opacity: 0.6;
+}
+
+@media screen and (max-width: 59.984em) {
+  .md-header__topic:first-child .md-ellipsis::after {
+    content: none;
+  }
+}

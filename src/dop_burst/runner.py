@@ -1,0 +1,1348 @@
+"""Core burst runner: routing, slot queue, execution, attach/watchdog/resume/reuse, settlement."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from typing import Any, Literal
+
+from dop_burst.bundle import BundleError, compute_repo_id, create_workspace_bundle, git_toplevel
+from dop_burst.cost import (
+    CostEntry,
+    CostSummary,
+    burst_cache_dir,
+    check_cost_brake,
+    record_cost,
+    summarize_costs,
+    write_exec_meta,
+)
+from dop_burst.plugins import load_backend
+from dop_burst.policy import (
+    DOP_BURST_ENV,
+    BurstMode,
+    BurstPolicy,
+    TargetPolicy,
+    check_allowed_origin,
+)
+from dop_burst.progress import PROGRESS_PREFIX, ProgressFilter, strip_progress_lines
+from dop_burst.protocols import (
+    CANCELLED_EXIT,
+    REMOTE_FAILED_EXIT,
+    SLOT_WAIT_EXIT,
+    WATCHDOG_GRACE_SECONDS,
+    BurstBackend,
+    BurstHandle,
+    BurstJobRequest,
+    ExternalCostReading,
+    TaskSpec,
+)
+from dop_burst.slots import (
+    ActiveRun,
+    FinishedRun,
+    SlotGrant,
+    SlotPushRequested,
+    SlotWaitTimeout,
+    acquire_local_slots,
+    answer_push_mark,
+    clear_cancel_mark,
+    clear_push_mark,
+    find_live_run,
+    in_flight_cost_usd,
+    list_active_runs,
+    logs_dir,
+    read_cancel_mark,
+    read_expected_seconds,
+    read_push_mark,
+    record_finished_run,
+    record_wall_seconds,
+    register_active_run,
+    unregister_active_run,
+    update_active_run,
+    workers_busy,
+    write_cancel_mark,
+    write_push_mark,
+)
+from dop_burst.wrapper import parse_exit_line
+
+# The run a command was started by, and the call all runs of one group belong to
+RUN_ID_ENV = "DOP_BURST_RUN_ID"
+GROUP_ENV = "DOP_BURST_GROUP"
+DEFAULT_EXPECTED_SECONDS = 300.0
+RESUME_MAX_AGE_SECONDS = 3600.0
+PUSH_WAIT_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """Resolved execution placement and human-readable explanation."""
+
+    place: Literal["local", "remote"]
+    reason: str
+    target_name: str | None = None
+    backend_name: str | None = None
+    target_policy: TargetPolicy | None = None
+    estimated_cost_usd: float = 0.0
+    cost_summary: CostSummary | None = None
+
+
+def _default_run_id() -> str:
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return f"{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def _run_title(label: str | None, cmd_preview: str, cwd: Path) -> str:
+    """Name a remote run in its provider's UI: `<label> · <branch> @ <sha>`, else by its command."""
+    if not label:
+        return f"dop-burst · {cwd.name} · {cmd_preview}"
+    proc = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    branch = _current_branch(cwd)
+    where = [cwd.name if branch in (None, "HEAD") else str(branch)]
+    if proc.returncode == 0:
+        where.append(f"@ {proc.stdout.strip()}")
+    return f"{label} · {' '.join(where)}"
+
+
+def _current_branch(cwd: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    name = proc.stdout.strip()
+    return name or None
+
+
+def _content_key(expected_tree: str, tasks: list[TaskSpec]) -> str:
+    payload = json.dumps(
+        {"tree": expected_tree, "tasks": [t.model_dump() for t in tasks]},
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _remote_records_dir(cache_dir: Path) -> Path:
+    return cache_dir / "remote-records"
+
+
+def _find_resumable_handle(
+    cache_dir: Path,
+    content_key: str,
+    target_name: str,
+) -> tuple[BurstHandle, Path] | None:
+    rec_dir = _remote_records_dir(cache_dir)
+    if not rec_dir.is_dir():
+        return None
+    now = time.time()
+    for file in sorted(rec_dir.glob("*.json"), reverse=True):
+        try:
+            raw = json.loads(file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if raw.get("finished"):
+            continue
+        if raw.get("content_key") != content_key or raw.get("target") != target_name:
+            continue
+        if now - float(raw.get("saved_at", 0.0)) > RESUME_MAX_AGE_SECONDS:
+            continue
+        try:
+            handle = BurstHandle.model_validate(raw["handle"])
+            return handle, file
+        except Exception:
+            continue
+    return None
+
+
+def _find_finished_record(
+    cache_dir: Path,
+    content_key: str,
+    target_name: str,
+) -> tuple[BurstHandle, int, Path] | None:
+    """Find a recent finished remote run for the same tree and tasks with cached artifacts."""
+    rec_dir = _remote_records_dir(cache_dir)
+    if not rec_dir.is_dir():
+        return None
+    now = time.time()
+    for file in sorted(rec_dir.glob("*.json"), reverse=True):
+        try:
+            raw = json.loads(file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not raw.get("finished"):
+            continue
+        if raw.get("content_key") != content_key or raw.get("target") != target_name:
+            continue
+        if now - float(raw.get("saved_at", 0.0)) > RESUME_MAX_AGE_SECONDS:
+            continue
+        exit_code = raw.get("exit_code")
+        if not isinstance(exit_code, int) or exit_code in {REMOTE_FAILED_EXIT, CANCELLED_EXIT}:
+            continue
+        art_raw = raw.get("artifacts_dir")
+        if not isinstance(art_raw, str) or not Path(art_raw).is_dir():
+            continue
+        try:
+            handle = BurstHandle.model_validate(raw["handle"])
+            return handle, exit_code, Path(art_raw)
+        except Exception:
+            continue
+    return None
+
+
+def _save_remote_record(
+    cache_dir: Path,
+    handle: BurstHandle,
+    content_key: str,
+    *,
+    finished: bool = False,
+    exit_code: int | None = None,
+    artifacts_dir: Path | None = None,
+) -> Path:
+    rec_dir = _remote_records_dir(cache_dir)
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    path = rec_dir / f"{handle.run_id}.json"
+    payload: dict[str, Any] = {
+        "content_key": content_key,
+        "target": handle.target,
+        "saved_at": time.time(),
+        "finished": finished,
+        "handle": handle.model_dump(),
+    }
+    if exit_code is not None:
+        payload["exit_code"] = exit_code
+    if artifacts_dir is not None:
+        payload["artifacts_dir"] = str(artifacts_dir)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def verdict_of(codes: list[int | None]) -> int:
+    """Overall verdict across tasks: first non-zero wins, 0 only if every task is 0, else 78."""
+    for code in codes:
+        if isinstance(code, int) and code != 0:
+            return code
+    if codes and all(code == 0 for code in codes):
+        return 0
+    return REMOTE_FAILED_EXIT
+
+
+def _merge_external_cost(
+    summary: CostSummary,
+    ext: ExternalCostReading | None,
+) -> CostSummary:
+    if ext is None:
+        return summary
+    return CostSummary(
+        day_usd=round(max(summary.day_usd, ext.day_usd), 6),
+        week_usd=round(max(summary.week_usd, ext.week_usd), 6),
+        month_usd=round(
+            max(
+                summary.month_usd, ext.month_usd if ext.month_usd is not None else summary.month_usd
+            ),
+            6,
+        ),
+        in_flight_usd=summary.in_flight_usd,
+    )
+
+
+def decide_route(
+    *,
+    policy: BurstPolicy,
+    cmd: list[str],
+    repo_id: str,
+    cache_dir: Path,
+    cwd: Path | None = None,
+    extra_tasks: list[TaskSpec] | None = None,
+    mode_override: BurstMode | None = None,
+    target_override: str | None = None,
+    route_name: str | None = None,
+    cpus_override: int | None = None,
+    memory_override: int | None = None,
+    timeout_minutes_override: int | None = None,
+    workers_needed: int = 1,
+    files_count: int | None = None,
+    label: str | None = None,
+    pushed: bool = False,
+    force: bool = False,
+    broken_reason: str | None = None,
+    env: dict[str, str] | None = None,
+    backend_loader: Callable[[str], BurstBackend] = load_backend,
+) -> RouteDecision:
+    """Decide whether to run locally or burst to a remote target, with a 1-line reason."""
+    e = env if env is not None else dict(os.environ)
+    if broken_reason:
+        return RouteDecision(place="local", reason=broken_reason)
+
+    forced = pushed and force
+    if not forced and e.get(DOP_BURST_ENV) == "0":
+        return RouteDecision(place="local", reason=f"{DOP_BURST_ENV}=0")
+
+    route = policy.routes.get(route_name or policy.default_route)
+    mode: BurstMode = mode_override or (route.mode if route is not None else "when-busy")
+
+    if not forced and mode == "never":
+        reason = "caller asked for local" if mode_override == "never" else "mode=never"
+        return RouteDecision(place="local", reason=reason)
+
+    expected_local_s = read_expected_seconds(
+        cache_dir,
+        repo_id,
+        cmd,
+        "local",
+        label=label,
+        files_count=files_count,
+    )
+    if (
+        not forced
+        and mode == "when-busy"
+        and policy.under_minutes > 0
+        and expected_local_s is not None
+        and expected_local_s < policy.under_minutes * 60.0
+    ):
+        return RouteDecision(
+            place="local",
+            reason=(
+                f"expected ~{expected_local_s / 60.0:.1f} min locally "
+                f"< under_minutes ({policy.under_minutes:.1f} min)"
+            ),
+        )
+
+    if not forced and not pushed and mode == "when-busy":
+        busy, free = workers_busy(
+            cache_dir,
+            policy.local_workers,
+            workers_needed,
+            label=label or "",
+            expect_s=expected_local_s,
+            exclude_pid=os.getpid(),
+        )
+        if not busy:
+            return RouteDecision(
+                place="local",
+                reason=(
+                    f"workers free (need {workers_needed}, {free} free of {policy.local_workers})"
+                ),
+            )
+
+    if target_override is not None:
+        candidate_names = [target_override]
+    elif route is not None and route.prefer:
+        candidate_names = list(route.prefer)
+    else:
+        candidate_names = list(policy.targets.keys())
+
+    if not candidate_names:
+        return RouteDecision(place="local", reason="no burst targets configured")
+
+    rejection_reasons: list[str] = []
+    expected_remote_s = (
+        read_expected_seconds(
+            cache_dir,
+            repo_id,
+            cmd,
+            "remote",
+            label=label,
+            files_count=files_count,
+        )
+        or expected_local_s
+        or DEFAULT_EXPECTED_SECONDS
+    )
+
+    for name in candidate_names:
+        tpol = policy.targets.get(name)
+        if tpol is None:
+            rejection_reasons.append(f"{name}: unknown target")
+            continue
+        if tpol.opt_in and target_override != name:
+            rejection_reasons.append(f"{name}: opt_in (pass --target {name})")
+            continue
+        if cwd is not None and tpol.allowed_origins:
+            ok_origin, origin_why = check_allowed_origin(cwd, tpol.allowed_origins)
+            if not ok_origin:
+                rejection_reasons.append(f"{name}: {origin_why}")
+                continue
+        try:
+            backend = backend_loader(tpol.backend)
+        except Exception as exc:
+            rejection_reasons.append(f"{name}: {exc}")
+            continue
+
+        cpus = cpus_override or tpol.cpus
+        mem = memory_override or tpol.memory_gib
+        timeout_s = (timeout_minutes_override or tpol.timeout_minutes) * 60
+        task = TaskSpec(
+            key="run",
+            cmd=cmd,
+            cpus=cpus,
+            memory_gib=mem,
+            timeout_seconds=timeout_s,
+        )
+        all_tasks = [task, *(extra_tasks or [])]
+        estimate = backend.estimate_cost_usd(all_tasks, expected_remote_s, tpol.options)
+        in_flight = in_flight_cost_usd(cache_dir, target=name)
+        summary = summarize_costs(cache_dir, target=name, in_flight_usd=in_flight)
+
+        if not forced:
+            read_billed = getattr(backend, "read_billed_cost", None)
+            if callable(read_billed):
+                try:
+                    ext_cost = read_billed(tpol.options)
+                except Exception as exc:
+                    rejection_reasons.append(f"{name}: billing failed ({exc})")
+                    continue
+                if isinstance(ext_cost, ExternalCostReading):
+                    summary = _merge_external_cost(summary, ext_cost)
+
+            brake = check_cost_brake(tpol.limits, summary, estimate)
+            if brake is not None:
+                rejection_reasons.append(f"{name}: {brake}")
+                continue
+
+        prefix = "forced by operator; " if forced else ("moved by operator; " if pushed else "")
+        return RouteDecision(
+            place="remote",
+            reason=(
+                f"{prefix}{tpol.backend}, {cpus} cpus / {mem} GiB, est. ~${estimate:.4f}; "
+                f"month ${summary.month_usd:.2f} / ${tpol.limits.month_usd:.2f}"
+            ),
+            target_name=name,
+            backend_name=tpol.backend,
+            target_policy=tpol,
+            estimated_cost_usd=estimate,
+            cost_summary=summary,
+        )
+
+    joined = "; ".join(rejection_reasons) or "no eligible target"
+    return RouteDecision(place="local", reason=f"all remote targets skipped ({joined})")
+
+
+def request_cancel(
+    cache_dir: Path,
+    *,
+    identifier: str | None = None,
+    branch: str | None = None,
+    reason: str = "",
+    policy: BurstPolicy | None = None,
+    backend_loader: Callable[[str], BurstBackend] = load_backend,
+) -> list[str]:
+    """Request cancellation (exit 79) for one run or every live run on `branch`."""
+    matches: list[ActiveRun] = []
+    if identifier is not None:
+        hit = find_live_run(cache_dir, identifier)
+        if hit is not None:
+            matches.append(hit)
+    elif branch is not None:
+        matches = [r for r in list_active_runs(cache_dir) if r.branch == branch]
+
+    cancelled_ids: list[str] = []
+    for run in matches:
+        write_cancel_mark(cache_dir, run.run_id, reason=reason)
+        if run.mode == "remote" and run.backend and run.execution_id:
+            try:
+                tpol = policy.targets.get(run.target or "") if policy is not None else None
+                backend = backend_loader(run.backend)
+                handle = BurstHandle(
+                    run_id=run.run_id,
+                    backend=run.backend,
+                    target=run.target or "",
+                    execution_id=run.execution_id,
+                    url=run.url,
+                    started_at=run.started_at,
+                    estimated_cost_usd=run.estimated_cost_usd,
+                )
+                backend.cancel(handle, tpol.options if tpol is not None else {})
+            except Exception:
+                pass
+        if run.pid > 0 and run.pid != os.getpid():
+            try:
+                os.kill(run.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        cancelled_ids.append(run.run_id)
+    return cancelled_ids
+
+
+def push_waiting_run(
+    cache_dir: Path,
+    identifier: str,
+    *,
+    force: bool = False,
+    wait_seconds: float = PUSH_WAIT_SECONDS,
+    poll_seconds: float = 0.2,
+) -> tuple[bool, str]:
+    """Ask a waiting local run to leave the slot queue and burst remotely."""
+    run = find_live_run(cache_dir, identifier)
+    if run is None:
+        return False, f"no live run matching '{identifier}'"
+    if run.mode != "local" or run.state != "waiting":
+        return False, f"run '{run.run_id}' is not waiting for local slots (state={run.state})"
+    write_push_mark(cache_dir, run.run_id, force=force)
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        mark = read_push_mark(cache_dir, run.run_id)
+        if mark is not None and "answer" in mark:
+            clear_push_mark(cache_dir, run.run_id)
+            answer = str(mark.get("answer"))
+            reason = str(mark.get("reason", ""))
+            if answer == "remote":
+                return True, f"pushed {run.run_id} to remote ({reason})"
+            return False, f"kept {run.run_id} waiting ({reason})"
+        if find_live_run(cache_dir, run.run_id) is None:
+            clear_push_mark(cache_dir, run.run_id)
+            return False, f"run '{run.run_id}' ended before responding"
+        time.sleep(poll_seconds)
+    clear_push_mark(cache_dir, run.run_id)
+    return False, f"run '{run.run_id}' did not respond within {wait_seconds:.0f}s"
+
+
+def _run_local_with_cancel(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_path: Path,
+    run_id: str,
+    cache_dir: Path,
+    quiet: bool,
+    err: Callable[[str], None],
+    on_progress: Callable[[dict[str, Any]], None],
+) -> tuple[int, str | None]:
+    """Execute a local subprocess in its own session, teeing to `log_path` with `.cancel`."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE if not quiet else subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    cancel_reason_seen: str | None = None
+
+    def _kill_group() -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait(timeout=2.0)
+
+    def _pump() -> None:
+        assert proc.stdout is not None
+        progress = ProgressFilter(on_progress)
+        with log_path.open("a", encoding="utf-8", buffering=1) as lf:
+            for raw in iter(proc.stdout.readline, b""):
+                text = progress.feed(raw.decode("utf-8", errors="replace"))
+                if not text:
+                    continue
+                lf.write(text)
+                lf.flush()
+                if not quiet:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+
+    pump_thread = threading.Thread(target=_pump, daemon=True)
+    pump_thread.start()
+
+    while proc.poll() is None:
+        reason = read_cancel_mark(cache_dir, run_id)
+        if reason is not None:
+            cancel_reason_seen = reason
+            _kill_group()
+            break
+        time.sleep(0.1)
+
+    pump_thread.join(timeout=3.0)
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+    if cancel_reason_seen is not None:
+        suffix = f": {cancel_reason_seen}" if cancel_reason_seen else ""
+        msg = f"burst: cancelled by operator{suffix}\n"
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(msg)
+        err(msg)
+        return CANCELLED_EXIT, cancel_reason_seen
+
+    return int(proc.returncode or 0), None
+
+
+def execute_burst(
+    *,
+    cmd: list[str],
+    cwd: Path,
+    policy: BurstPolicy,
+    extra_tasks: list[TaskSpec] | None = None,
+    custom_definition: Path | None = None,
+    definition_init: list[str] | None = None,
+    mode_override: BurstMode | None = None,
+    target_override: str | None = None,
+    route_name: str | None = None,
+    cpus_override: int | None = None,
+    memory_override: int | None = None,
+    timeout_minutes_override: int | None = None,
+    workers_needed: int = 1,
+    min_workers: int | None = None,
+    wait_timeout_seconds: float = 3600.0,
+    ignore_slots: bool = False,
+    files_count: int | None = None,
+    label: str | None = None,
+    task_id: str | None = None,
+    commit_run: bool = False,
+    fresh: bool = False,
+    extra_env: dict[str, str] | None = None,
+    broken_reason: str | None = None,
+    artifacts_out: Path | None = None,
+    dry_run: bool = False,
+    quiet: bool = False,
+    poll_interval_seconds: float | None = None,
+    slot_poll_seconds: float = 0.5,
+    watchdog_grace_seconds: float = WATCHDOG_GRACE_SECONDS,
+    env: dict[str, str] | None = None,
+    cache_dir: Path | None = None,
+    backend_loader: Callable[[str], BurstBackend] = load_backend,
+    write_err: Callable[[str], None] | None = None,
+    write_out: Callable[[str], None] | None = None,
+) -> tuple[int, RouteDecision]:
+    """Route and execute `cmd` locally (under flock slots) or on a remote BurstBackend."""
+    e = env if env is not None else dict(os.environ)
+    if extra_env:
+        e = {**e, **extra_env}
+    cache = cache_dir if cache_dir is not None else burst_cache_dir(e)
+    def _default_err(s: str) -> None:
+        sys.stderr.write(s)
+
+    def _default_out(s: str) -> None:
+        sys.stdout.write(s)
+
+    err: Callable[[str], None] = write_err if write_err is not None else _default_err
+    out: Callable[[str], None] = write_out if write_out is not None else _default_out
+
+    try:
+        repo_root = git_toplevel(cwd)
+        repo_id = compute_repo_id(repo_root)
+    except BundleError:
+        repo_root = cwd.resolve()
+        repo_id = compute_repo_id(repo_root)
+
+    run_label = label or (cmd[0] if cmd else "run")
+    effective_task_id = task_id or e.get("DOP_TASK_ID") or e.get("BUILD_UNIT") or None
+    branch = _current_branch(repo_root)
+
+    decision = decide_route(
+        policy=policy,
+        cmd=cmd,
+        repo_id=repo_id,
+        cache_dir=cache,
+        cwd=repo_root,
+        extra_tasks=extra_tasks,
+        mode_override=mode_override,
+        target_override=target_override,
+        route_name=route_name,
+        cpus_override=cpus_override,
+        memory_override=memory_override,
+        timeout_minutes_override=timeout_minutes_override,
+        workers_needed=workers_needed,
+        files_count=files_count,
+        label=run_label,
+        broken_reason=broken_reason,
+        env=e,
+        backend_loader=backend_loader,
+    )
+
+    cmd_preview = " ".join(cmd[:4]) + (" …" if len(cmd) > 4 else "")
+    dest_label = decision.target_name if decision.place == "remote" else "local"
+    err(f"burst: {cmd_preview} -> {dest_label} ({decision.reason})\n")
+
+    if dry_run:
+        return 0, decision
+
+    run_id = _default_run_id()
+    outer_run_id = e.get(RUN_ID_ENV) or ""
+    group = e.get(GROUP_ENV) or outer_run_id or run_id
+    e = {**e, RUN_ID_ENV: run_id, GROUP_ENV: group}
+    called_at = time.time()
+
+    def _forward_progress(data: dict[str, Any]) -> None:
+        # The run around this one reads its command's output, so it learns the progress there.
+        if outer_run_id:
+            out(f"{PROGRESS_PREFIX}{json.dumps(data, separators=(',', ':'))}\n")
+    persistent_run_dir = logs_dir(cache) / run_id
+    persistent_log = (
+        (artifacts_out / "log.txt")
+        if artifacts_out is not None
+        else (persistent_run_dir / "log.txt")
+    )
+
+    def _record_done(
+        *,
+        mode: Literal["local", "remote"],
+        exit_code: int,
+        run_started_at: float | None,
+        workers: int,
+        cost_usd: float = 0.0,
+        url: str | None = None,
+        error: str = "",
+    ) -> None:
+        ended_at = time.time()
+        waited = max(0.0, (run_started_at or ended_at) - called_at)
+        dur = max(0.0, ended_at - (run_started_at or called_at))
+        record_finished_run(
+            cache,
+            FinishedRun(
+                run_id=run_id,
+                pid=os.getpid(),
+                mode=mode,
+                label=run_label,
+                task_id=effective_task_id,
+                branch=branch,
+                cwd=str(cwd),
+                cmd=cmd,
+                started_at=called_at,
+                run_started_at=run_started_at,
+                ended_at=ended_at,
+                waited_seconds=round(waited, 2),
+                duration_seconds=round(dur, 2),
+                workers=workers,
+                target=decision.target_name,
+                backend=decision.backend_name,
+                route_reason=decision.reason,
+                cost_usd=round(cost_usd, 6),
+                exit_code=exit_code,
+                url=url,
+                log_path=str(persistent_log) if persistent_log.is_file() else None,
+                commit_run=commit_run,
+                error=error,
+                group=group,
+            ),
+        )
+
+    if decision.place == "local":
+        grant: SlotGrant | None = None
+        note = ActiveRun(
+            run_id=run_id,
+            pid=os.getpid(),
+            mode="local",
+            cmd=cmd,
+            cwd=str(cwd),
+            started_at=called_at,
+            workers=0 if ignore_slots else workers_needed,
+            state="running" if ignore_slots else "waiting",
+            label=run_label,
+            task_id=effective_task_id,
+            branch=branch,
+            route_reason=decision.reason,
+            workers_needed=workers_needed,
+            budget=policy.local_workers,
+            run_started_at=called_at if ignore_slots else None,
+            wait_until=None if ignore_slots else (called_at + wait_timeout_seconds),
+            log_path=str(persistent_log),
+            commit_run=commit_run,
+            group=group,
+        )
+        local_note_path = register_active_run(cache, note)
+        pushed_decision: RouteDecision | None = None
+        wait_interrupted = False
+        is_main_thread = threading.current_thread() is threading.main_thread()
+        prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
+
+        def _handle_wait_sigterm(_signum: int, _frame: Any) -> None:
+            nonlocal wait_interrupted
+            wait_interrupted = True
+
+        if is_main_thread:
+            signal.signal(signal.SIGTERM, _handle_wait_sigterm)
+
+        def _on_push(force: bool) -> bool:
+            nonlocal pushed_decision
+            cand = decide_route(
+                policy=policy,
+                cmd=cmd,
+                repo_id=repo_id,
+                cache_dir=cache,
+                cwd=repo_root,
+                extra_tasks=extra_tasks,
+                mode_override=None,
+                target_override=target_override,
+                route_name=route_name,
+                cpus_override=cpus_override,
+                memory_override=memory_override,
+                timeout_minutes_override=timeout_minutes_override,
+                workers_needed=workers_needed,
+                files_count=files_count,
+                label=run_label,
+                pushed=True,
+                force=force,
+                broken_reason=broken_reason,
+                env=e,
+                backend_loader=backend_loader,
+            )
+            answer_push_mark(
+                cache,
+                run_id,
+                answer="remote" if cand.place == "remote" else "local",
+                reason=cand.reason,
+            )
+            if cand.place == "remote":
+                pushed_decision = cand
+                return True
+            err(f"burst: push stayed local ({cand.reason})\n")
+            return False
+
+        try:
+            expected_local_s = read_expected_seconds(
+                cache, repo_id, cmd, "local", label=run_label, files_count=files_count
+            )
+            if not ignore_slots:
+                try:
+                    grant = acquire_local_slots(
+                        cache,
+                        run_id=run_id,
+                        label=run_label,
+                        budget=policy.local_workers,
+                        need=workers_needed,
+                        min_need=min_workers,
+                        wait_timeout_s=wait_timeout_seconds,
+                        poll_s=slot_poll_seconds,
+                        expect_s=expected_local_s,
+                        check_cancel=lambda: (
+                            wait_interrupted or read_cancel_mark(cache, run_id) is not None
+                        ),
+                        on_push_request=_on_push,
+                        on_wait_log=err,
+                    )
+                except SlotPushRequested:
+                    assert pushed_decision is not None
+                    decision = pushed_decision
+                    # Leave the answered .remote mark for push_waiting_run() to read and delete.
+                    local_note_path.unlink(missing_ok=True)
+                    err(
+                        f"burst: {cmd_preview} -> {decision.target_name} ({decision.reason})\n"
+                    )
+                    grant = None
+                except SlotWaitTimeout as exc:
+                    cancel_reason = read_cancel_mark(cache, run_id)
+                    if cancel_reason is not None:
+                        suffix = f": {cancel_reason}" if cancel_reason else ""
+                        err(f"burst: cancelled by operator{suffix}\n")
+                        _record_done(
+                            mode="local",
+                            exit_code=CANCELLED_EXIT,
+                            run_started_at=None,
+                            workers=0,
+                        )
+                        return CANCELLED_EXIT, decision
+                    err(f"burst: {exc}\n")
+                    _record_done(
+                        mode="local",
+                        exit_code=SLOT_WAIT_EXIT,
+                        run_started_at=None,
+                        workers=0,
+                    )
+                    return SLOT_WAIT_EXIT, decision
+
+            if decision.place == "local":
+                if is_main_thread and prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                run_started_at = time.time()
+                held_units = grant.units if grant is not None else 0
+                note = note.model_copy(
+                    update={
+                        "state": "running",
+                        "workers": held_units,
+                        "run_started_at": run_started_at,
+                        "wait_until": None,
+                        "expected_seconds": expected_local_s,
+                    }
+                )
+                update_active_run(local_note_path, note)
+
+                def _local_progress(data: dict[str, Any]) -> None:
+                    update_active_run(local_note_path, note.model_copy(update={"progress": data}))
+                    _forward_progress(data)
+
+                started = time.monotonic()
+                rc, cancel_seen = _run_local_with_cancel(
+                    cmd,
+                    cwd=cwd,
+                    env=e,
+                    log_path=persistent_log,
+                    run_id=run_id,
+                    cache_dir=cache,
+                    quiet=quiet,
+                    err=err,
+                    on_progress=_local_progress,
+                )
+                wall = time.monotonic() - started
+                if cancel_seen is None and rc == 0:
+                    record_wall_seconds(
+                        cache,
+                        repo_id,
+                        cmd,
+                        "local",
+                        wall,
+                        label=run_label,
+                        files_count=files_count,
+                    )
+                _record_done(
+                    mode="local",
+                    exit_code=rc,
+                    run_started_at=run_started_at,
+                    workers=held_units,
+                )
+                return rc, decision
+        finally:
+            if grant is not None:
+                grant.release()
+            if decision.place == "local":
+                clear_cancel_mark(cache, run_id)
+                unregister_active_run(local_note_path)
+
+    assert decision.target_name is not None
+    assert decision.target_policy is not None
+    tpol = decision.target_policy
+    backend = backend_loader(tpol.backend)
+
+    cpus = cpus_override or tpol.cpus
+    mem = memory_override or tpol.memory_gib
+    timeout_s = (timeout_minutes_override or tpol.timeout_minutes) * 60
+    task = TaskSpec(
+        key="run",
+        cmd=cmd,
+        cpus=cpus,
+        memory_gib=mem,
+        timeout_seconds=timeout_s,
+        env=dict(extra_env) if extra_env else {},
+    )
+    all_tasks = [task, *(extra_tasks or [])]
+    effective_poll_s = (
+        poll_interval_seconds
+        if poll_interval_seconds is not None
+        else float(getattr(backend, "preferred_poll_seconds", 3.0))
+    )
+
+    tmp_run_dir = Path(tempfile.mkdtemp(prefix=f"dop-burst-{run_id}-"))
+    bundle_dir = tmp_run_dir / "bundle"
+    art_dir = artifacts_out if artifacts_out is not None else (persistent_run_dir / "artifacts")
+    art_dir.mkdir(parents=True, exist_ok=True)
+    local_log = art_dir / "log.txt"
+    persistent_log = local_log
+
+    remote_note_path: Path | None = None
+    handle: BurstHandle | None = None
+    record_path: Path | None = None
+    cancelled = False
+    cancel_reason_text = ""
+    watchdog_triggered = False
+
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = signal.getsignal(signal.SIGINT) if is_main_thread else None
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
+    has_sighup = hasattr(signal, "SIGHUP")
+    prev_sighup = (
+        signal.getsignal(signal.SIGHUP) if (is_main_thread and has_sighup) else None
+    )
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal cancelled, cancel_reason_text
+        cancelled = True
+        mark_reason = read_cancel_mark(cache, run_id)
+        if mark_reason is not None:
+            cancel_reason_text = mark_reason
+        if handle is not None:
+            try:
+                backend.cancel(handle, tpol.options)
+            except Exception:
+                pass
+
+    try:
+        remote_note = ActiveRun(
+            run_id=run_id,
+            pid=os.getpid(),
+            mode="remote",
+            cmd=cmd,
+            cwd=str(cwd),
+            started_at=called_at,
+            run_started_at=time.time(),
+            workers=0,
+            workers_needed=0,
+            budget=policy.local_workers,
+            state="running",
+            label=run_label,
+            task_id=effective_task_id,
+            branch=branch,
+            route_reason=decision.reason,
+            target=decision.target_name,
+            backend=tpol.backend,
+            estimated_cost_usd=decision.estimated_cost_usd,
+            log_path=str(local_log),
+            commit_run=commit_run,
+            phase="bundling",
+            group=group,
+            expected_seconds=read_expected_seconds(
+                cache, repo_id, cmd, "remote", label=run_label, files_count=files_count
+            ),
+        )
+        remote_note_path = register_active_run(cache, remote_note)
+        bundle = create_workspace_bundle(repo_root, bundle_dir)
+        ckey = _content_key(bundle.expected_tree, all_tasks)
+
+        if not fresh and custom_definition is None:
+            reused = _find_finished_record(cache, ckey, decision.target_name)
+            if reused is not None:
+                prev_handle, prev_code, prev_art_dir = reused
+                shutil.copytree(prev_art_dir, art_dir, dirs_exist_ok=True)
+                err(
+                    f"burst: reused remote run {prev_handle.execution_id} "
+                    f"(same workspace & command, exit={prev_code})\n"
+                )
+                _record_done(
+                    mode="remote",
+                    exit_code=prev_code,
+                    run_started_at=called_at,
+                    workers=0,
+                    cost_usd=0.0,
+                    url=prev_handle.url,
+                )
+                return prev_code, decision
+
+        target_cfg: dict[str, Any] = {
+            **tpol.options,
+            "target_name": decision.target_name,
+            "cwd": str(repo_root),
+        }
+        if custom_definition is not None:
+            target_cfg["custom_definition"] = str(custom_definition.resolve())
+            target_cfg["definition_init"] = list(definition_init or [])
+
+        raw_prepare = tpol.options.get("prepare_cmd")
+        prepare_cmd = (
+            [str(p) for p in raw_prepare] if isinstance(raw_prepare, list) and raw_prepare else None
+        )
+
+        resumed = (
+            None
+            if custom_definition is not None
+            else _find_resumable_handle(cache, ckey, decision.target_name)
+        )
+        if resumed is not None:
+            handle, record_path = resumed
+            err(f"burst: re-attaching to {handle.execution_id} (same workspace & command)\n")
+        else:
+            req = BurstJobRequest(
+                run_id=run_id,
+                title=_run_title(label, cmd_preview, repo_root),
+                bundle=bundle,
+                tasks=all_tasks,
+                prepare_cmd=prepare_cmd,
+                target_config=target_cfg,
+            )
+            remote_note = remote_note.model_copy(update={"phase": "launching"})
+            update_active_run(remote_note_path, remote_note)
+            handle = backend.start(req)
+            record_path = _save_remote_record(cache, handle, ckey, finished=False)
+            if handle.url:
+                err(f"burst: started {handle.execution_id} ({handle.url})\n")
+
+        if handle.run_id != run_id:
+            # A re-attached execution keeps the run id its cancel marks are filed under.
+            unregister_active_run(remote_note_path)
+        remote_note = remote_note.model_copy(
+            update={
+                "run_id": handle.run_id,
+                "started_at": handle.started_at,
+                "run_started_at": handle.started_at,
+                "execution_id": handle.execution_id,
+                "url": handle.url,
+                "phase": "starting",
+            }
+        )
+        remote_note_path = register_active_run(cache, remote_note)
+
+        if is_main_thread:
+            signal.signal(signal.SIGINT, _on_signal)
+            signal.signal(signal.SIGTERM, _on_signal)
+            if has_sighup:
+                signal.signal(signal.SIGHUP, _on_signal)
+
+        by_task: dict[str, dict[str, Any]] = {}
+
+        def _remote_progress(tkey: str, data: dict[str, Any]) -> None:
+            nonlocal remote_note
+            # Parallel tasks report apart, so the last one to print must not hide the others.
+            by_task[tkey] = data
+            if len(all_tasks) > 1:
+                data = {"tasks": dict(by_task)}
+            remote_note = remote_note.model_copy(update={"progress": data})
+            assert remote_note_path is not None
+            update_active_run(remote_note_path, remote_note)
+            _forward_progress(data)
+
+        filters: dict[str, ProgressFilter] = {}
+        cursor: dict[str, int] = {}
+        exit_seen_at: dict[str, float] = {}
+        exit_codes_from_log: dict[str, int] = {}
+        last_poll = None
+        started_wall = time.monotonic()
+
+        while True:
+            mark_reason = read_cancel_mark(cache, handle.run_id)
+            if mark_reason is not None and not cancelled:
+                cancel_reason_text = mark_reason
+                cancelled = True
+                try:
+                    backend.cancel(handle, target_cfg)
+                except Exception:
+                    pass
+
+            if cancelled:
+                suffix = f": {cancel_reason_text}" if cancel_reason_text else ""
+                err(f"burst: cancelled by operator{suffix}\n")
+                _record_done(
+                    mode="remote",
+                    exit_code=CANCELLED_EXIT,
+                    run_started_at=handle.started_at,
+                    workers=0,
+                    url=handle.url,
+                )
+                return CANCELLED_EXIT, decision
+
+            poll = backend.poll(handle, cursor, target_cfg)
+            last_poll = poll
+            cursor = dict(poll.cursor)
+
+            for tkey, chunk in poll.log_chunks.items():
+                if not chunk:
+                    continue
+                if tkey not in filters:
+                    filters[tkey] = ProgressFilter(partial(_remote_progress, tkey))
+                shown = filters[tkey].feed(chunk)
+                with local_log.open("a", encoding="utf-8") as lf:
+                    lf.write(shown)
+                if remote_note.phase:
+                    remote_note = remote_note.model_copy(update={"phase": ""})
+                    update_active_run(remote_note_path, remote_note)
+                if not quiet:
+                    out(shown)
+                for line in chunk.splitlines():
+                    parsed_code = parse_exit_line(line)
+                    if parsed_code is not None:
+                        exit_codes_from_log[tkey] = parsed_code
+                        exit_seen_at.setdefault(tkey, time.monotonic())
+
+            if poll.done:
+                break
+
+            now_mono = time.monotonic()
+            open_tasks = [
+                k
+                for k in handle.meta.get("task_keys", [t.key for t in all_tasks])
+                if (outcome := poll.tasks.get(str(k))) is None or not outcome.done
+            ]
+            # A backend may report its tasks done only together, so a task that printed its exit
+            # line is hung only when no other task is still working.
+            if open_tasks and all(
+                str(k) in exit_seen_at
+                and now_mono - exit_seen_at[str(k)] >= watchdog_grace_seconds
+                for k in open_tasks
+            ):
+                watchdog_triggered = True
+                err(
+                    f"burst: watchdog cancelling {handle.execution_id} "
+                    f"(task '{open_tasks[0]}' still open {watchdog_grace_seconds:.0f}s "
+                    f"after exit line)\n"
+                )
+                try:
+                    backend.cancel(handle, target_cfg)
+                except Exception:
+                    pass
+                break
+            time.sleep(effective_poll_s)
+
+        wall_seconds = round(time.monotonic() - started_wall, 3)
+
+        try:
+            backend.fetch_artifacts(handle, art_dir, target_cfg)
+        except Exception as exc:
+            err(f"burst: warning: failed to fetch artifacts: {exc}\n")
+        for fetched_log in (art_dir / "log.txt", *art_dir.glob("task-*/log.txt")):
+            strip_progress_lines(fetched_log)
+
+        if custom_definition is None:
+            tree_file = art_dir / "tree.txt"
+            if tree_file.is_file():
+                remote_tree = tree_file.read_text(encoding="utf-8").strip()
+                if remote_tree and remote_tree != bundle.expected_tree:
+                    err(
+                        f"burst: tree mismatch! expected {bundle.expected_tree}, "
+                        f"runner tested {remote_tree}\n"
+                    )
+                    _record_done(
+                        mode="remote",
+                        exit_code=REMOTE_FAILED_EXIT,
+                        run_started_at=handle.started_at,
+                        workers=0,
+                        url=handle.url,
+                        error=f"tree mismatch: runner tested {remote_tree}",
+                    )
+                    return REMOTE_FAILED_EXIT, decision
+
+        # Append secondary task logs behind `── <key> task ──` and collect per-task verdicts
+        task_keys = [str(k) for k in handle.meta.get("task_keys", [t.key for t in all_tasks])]
+        per_task_codes: list[int | None] = []
+        for idx, tkey in enumerate(task_keys):
+            t_dir = art_dir if idx == 0 else (art_dir / f"task-{tkey}")
+            if idx > 0 and (t_dir / "log.txt").is_file():
+                sec_log = (t_dir / "log.txt").read_text(encoding="utf-8", errors="replace")
+                with local_log.open("a", encoding="utf-8") as lf:
+                    lf.write(f"── {tkey} task ──\n{sec_log}")
+            t_code: int | None = None
+            t_run_json = t_dir / "run.json"
+            if t_run_json.is_file():
+                try:
+                    meta = json.loads(t_run_json.read_text(encoding="utf-8"))
+                    if isinstance(meta.get("exit_code"), int):
+                        t_code = int(meta["exit_code"])
+                except Exception:
+                    pass
+            if t_code is None and (watchdog_triggered or custom_definition is not None):
+                t_code = exit_codes_from_log.get(tkey)
+            if t_code is None and len(task_keys) == 1:
+                if tkey in exit_codes_from_log:
+                    t_code = exit_codes_from_log[tkey]
+                elif last_poll is not None:
+                    t_out = last_poll.tasks.get(tkey)
+                    if t_out is not None and t_out.exit_code is not None:
+                        t_code = t_out.exit_code
+            per_task_codes.append(t_code)
+
+        infra_error = ""
+        if last_poll is not None and last_poll.failed_infrastructure:
+            infra_error = last_poll.infra_error or "infrastructure failure without a reason"
+            if last_poll.infra_error:
+                err(f"burst: infrastructure error: {last_poll.infra_error}\n")
+            final_code = REMOTE_FAILED_EXIT
+        else:
+            final_code = verdict_of(per_task_codes)
+            if final_code == REMOTE_FAILED_EXIT:
+                outcomes = last_poll.tasks if last_poll is not None else {}
+                reasons = []
+                for k, task_code in zip(task_keys, per_task_codes, strict=True):
+                    if task_code is None or task_code == REMOTE_FAILED_EXIT:
+                        outcome = outcomes.get(k)
+                        told = outcome.error if outcome is not None else None
+                        reasons.append(f"task {k}: {told or 'ended without an exit code'}")
+                infra_error = "; ".join(reasons)
+                err(f"burst: no verdict: {infra_error}\n")
+
+        measured_cost = (
+            last_poll.measured_cost_usd
+            if last_poll is not None and last_poll.measured_cost_usd is not None
+            else backend.estimate_cost_usd(all_tasks, wall_seconds, tpol.options)
+        )
+        record_cost(
+            cache,
+            CostEntry(
+                timestamp=datetime.now(UTC).isoformat(),
+                run_id=handle.run_id,
+                target=decision.target_name,
+                backend=tpol.backend,
+                cost_usd=round(measured_cost, 6),
+                duration_seconds=wall_seconds,
+                cpus=cpus,
+                memory_gib=mem,
+                exit_code=final_code,
+            ),
+        )
+        write_exec_meta(
+            cost_usd=measured_cost,
+            backend=tpol.backend,
+            target=decision.target_name,
+            run_id=handle.run_id,
+            duration_seconds=wall_seconds,
+            env=e,
+        )
+        record_wall_seconds(
+            cache,
+            repo_id,
+            cmd,
+            "remote",
+            wall_seconds,
+            label=run_label,
+            files_count=files_count,
+        )
+        if record_path is not None:
+            _save_remote_record(
+                cache,
+                handle,
+                ckey,
+                finished=True,
+                exit_code=final_code,
+                artifacts_dir=art_dir,
+            )
+        _record_done(
+            mode="remote",
+            exit_code=final_code,
+            run_started_at=handle.started_at,
+            workers=0,
+            cost_usd=measured_cost,
+            url=handle.url,
+            error=infra_error,
+        )
+        return final_code, decision
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        stage = "lost" if handle is not None else "failed to start"
+        err(f"burst: remote run {stage} on {decision.target_name}: {error}\n")
+        _record_done(
+            mode="remote",
+            exit_code=REMOTE_FAILED_EXIT,
+            run_started_at=handle.started_at if handle is not None else called_at,
+            workers=0,
+            url=handle.url if handle is not None else None,
+            error=error,
+        )
+        return REMOTE_FAILED_EXIT, decision
+    finally:
+        if is_main_thread:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if has_sighup and prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
+        if remote_note_path is not None:
+            unregister_active_run(remote_note_path)
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        shutil.rmtree(tmp_run_dir, ignore_errors=True)

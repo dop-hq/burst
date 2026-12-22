@@ -1,0 +1,59 @@
+# Routing and cost
+
+Every `dop-burst` invocation decides whether to run locally or on a remote target and prints a one-line explanation on `stderr` before starting.
+
+## Route decision flow
+
+The router evaluates overrides, duration history, local worker availability, origin guards, and cost brakes in fixed order.
+
+```mermaid
+flowchart TD
+    START["dop-burst cmd"] --> ENV{"DOP_BURST=0 or mode=never?"}
+    ENV -->|yes| LOC["Run locally"]
+    ENV -->|no| UNDER{"when-busy and expected < under_minutes?"}
+    UNDER -->|yes| LOC
+    UNDER -->|no| SLOTS{"when-busy and local workers free?"}
+    SLOTS -->|yes| LOC
+    SLOTS -->|no| CAND["Walk route.prefer targets"]
+    CAND --> CHECK{"opt_in, allowed_origins, billing & limits ok?"}
+    CHECK -->|yes| REM["Burst to target"]
+    CHECK -->|no| NEXT{"More targets in prefer?"}
+    NEXT -->|yes| CAND
+    NEXT -->|no| LOC
+```
+
+1. If `DOP_BURST=0` or the effective mode is `never` (`--local`), the command runs locally.
+2. Under `when-busy`, if `history.json` holds a prior local duration below `under_minutes`, the command stays local so short runs avoid remote overhead.
+3. Under `when-busy`, if at least `workers_needed` local slots are free out of `local_workers`, the command runs locally.
+4. Otherwise, routing walks `route.prefer` (or the single `--target` override) and picks the first target that passes every guard:
+   - `opt_in`: an `opt_in: true` target is skipped in automatic routes unless selected explicitly with `--target <name>`.
+   - `allowed_origins`: when non-empty, `git remote get-url origin` (normalized across SSH and HTTPS) must match an entry before billing or upload runs.
+   - `read_billed_cost`: when a backend implements external billing lookup, any CLI or parse failure rejects that target fail-closed instead of assuming `$0.00`.
+   - Cost brake: `spent + in_flight_usd + estimated_cost_usd` must stay within `day_usd`, `week_usd`, and `month_usd`.
+5. When no target qualifies, `dop-burst` falls back to local execution and prints every rejection reason on the route line.
+
+## Local worker slots
+
+Active runs write a PID-stamped JSON note to `~/.cache/dop/burst/runs/<run-id>.json` and remove it on exit.
+`list_active_runs` checks liveness with `os.kill(pid, 0)` and prunes stale notes left by crashed processes.
+Free local workers equal `local_workers` minus the sum of `workers` held by live local runs (excluding the calling PID).
+
+## Three-tier cost brake and ledger
+
+Every completed remote run appends one locked JSON line to `~/.cache/dop/burst/cost.jsonl` with its UTC timestamp, `run_id`, `target`, `backend`, `cost_usd`, `duration_seconds`, `cpus`, `memory_gib`, and `exit_code`.
+
+- `day_usd`: spend since `00:00` UTC today.
+- `week_usd`: spend over the rolling 7-day UTC window.
+- `month_usd`: spend since day `1` of the current UTC calendar month.
+- `in_flight_usd`: sum of `estimated_cost_usd` across currently live remote runs for that target.
+
+When a backend supplies an `ExternalCostReading` (`read_billed_cost`), the brake takes `max(local_ledger, external_billed)` per window to absorb provider billing lag.
+A limit set to `0` disables remote execution for that target immediately.
+
+## Route line examples
+
+```text
+burst: uv run pytest -q -> local (workers free (need 1, 5 free of 5))
+burst: uv run pytest -q -> gcp-ultra (gcp, 4 cpus / 8 GiB, est. ~$0.0042; month $0.12 / $35.00)
+burst: uv run pytest -q -> local (all remote targets skipped (gcp-ultra: month limit reached: $34.95, est. ~$0.1000 > $35.00/month))
+```

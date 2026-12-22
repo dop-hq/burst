@@ -1,0 +1,392 @@
+"""RwxBurstBackend: RWX Cloud BurstBackend plugin for dop-burst."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tarfile
+import tempfile
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from dop_burst.plugin import (
+    CONTRACT_VERSION,
+    PROGRESS_PREFIX,
+    BurstHandle,
+    BurstJobRequest,
+    BurstPoll,
+    ExternalCostReading,
+    TaskOutcome,
+    TaskSpec,
+)
+from dop_burst_rwx.billing import read_rwx_billing
+from dop_burst_rwx.definition import (
+    COPY_PREFIX,
+    build_rwx_remote_line,
+    generate_default_ci_yml,
+    wrap_custom_definition,
+)
+from dop_burst_rwx.logs import (
+    extract_body_lines,
+    find_stamped_exit_line,
+    parse_rwx_json,
+    still_open,
+)
+from dop_burst_rwx.sizing import (
+    RWX_MIN_BILLED_SECONDS,
+    estimate_task_cost_usd,
+    fit_rwx_cpus,
+    rwx_timeout_minutes,
+)
+
+
+def _rwx_bin(target_config: Mapping[str, Any]) -> str:
+    return str(target_config.get("rwx_bin", "rwx"))
+
+
+def _init_keys_for(task_key: str) -> tuple[str, str, str]:
+    if task_key == "run":
+        return "cmd", "cpus", "run-timeout"
+    if task_key == "e2e":
+        return "e2e-cmd", "e2e-cpus", "e2e-timeout"
+    return f"{task_key}-cmd", f"{task_key}-cpus", f"{task_key}-timeout"
+
+
+def _repo_https_origin(cwd: Path, target_config: Mapping[str, Any]) -> str:
+    explicit = target_config.get("repository")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return "https://github.com/example/repo.git"
+    url = proc.stdout.strip()
+    if url.startswith("git@") and ":" in url:
+        host_and_path = url[4:].replace(":", "/", 1)
+        return f"https://{host_and_path}"
+    return url
+
+
+def _find_tar_file(directory: Path) -> Path | None:
+    for item in sorted(directory.rglob("*.tar")):
+        if item.is_file():
+            return item
+    return None
+
+
+class RwxBurstBackend:
+    """BurstBackend executing tasks on RWX Cloud via the `rwx` CLI."""
+
+    name = "rwx"
+    contract_version = CONTRACT_VERSION
+    preferred_poll_seconds = 10.0
+
+    def estimate_cost_usd(
+        self,
+        tasks: Sequence[TaskSpec],
+        expected_seconds: float,
+        target_config: Mapping[str, Any],
+    ) -> float:
+        return round(
+            sum(estimate_task_cost_usd(t.cpus, expected_seconds, task_key=t.key) for t in tasks),
+            6,
+        )
+
+    def read_billed_cost(
+        self,
+        target_config: Mapping[str, Any],
+    ) -> ExternalCostReading | None:
+        if target_config.get("skip_billing_api") is True:
+            return None
+        return read_rwx_billing(rwx_bin=_rwx_bin(target_config))
+
+    def start(self, req: BurstJobRequest) -> BurstHandle:
+        rwx = _rwx_bin(req.target_config)
+        cwd_raw = req.target_config.get("cwd")
+        cwd = Path(str(cwd_raw)) if cwd_raw else Path.cwd()
+        rwx_dir = cwd / ".rwx"
+        rwx_dir_existed = rwx_dir.exists()
+
+        custom_def_raw = req.target_config.get("custom_definition")
+        temp_def_path: Path | None = None
+        artifacts_expected = True
+        task_keys: list[str]
+        task_cpus: dict[str, int] = {}
+
+        try:
+            if custom_def_raw:
+                artifacts_expected = False
+                src_path = Path(str(custom_def_raw))
+                timeout_min = rwx_timeout_minutes(
+                    max((t.timeout_seconds for t in req.tasks), default=600)
+                )
+                wrapped_text, task_keys = wrap_custom_definition(
+                    src_path.read_text(encoding="utf-8"),
+                    timeout_min,
+                )
+                rwx_dir.mkdir(parents=True, exist_ok=True)
+                temp_def_path = rwx_dir / (
+                    f"{COPY_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:6]}-{src_path.name}"
+                )
+                temp_def_path.write_text(wrapped_text, encoding="utf-8")
+                init_args: list[str] = []
+                for item in req.target_config.get("definition_init", []):
+                    init_args.extend(["--init", str(item)])
+                cli_args = [
+                    rwx,
+                    "run",
+                    str(temp_def_path),
+                    *init_args,
+                    "--title",
+                    req.title,
+                    "--json",
+                ]
+                for tkey in task_keys:
+                    task_cpus[tkey] = fit_rwx_cpus(
+                        req.tasks[0].cpus if req.tasks else 4, task_key=tkey
+                    )
+            else:
+                def_rel = str(req.target_config.get("definition", ".rwx/ci.yml"))
+                def_path = cwd / def_rel
+                if not def_path.is_file():
+                    rwx_dir.mkdir(parents=True, exist_ok=True)
+                    temp_def_path = (
+                        rwx_dir / f"{COPY_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:6]}.yml"
+                    )
+                    repo_url = _repo_https_origin(cwd, req.target_config)
+                    base_img = str(req.target_config.get("base_image", "ubuntu:24.04"))
+                    temp_def_path.write_text(
+                        generate_default_ci_yml(repo_url, base_image=base_img),
+                        encoding="utf-8",
+                    )
+                    def_path = temp_def_path
+
+                task_keys = [t.key for t in req.tasks]
+                init_args = []
+                target_args: list[str] = []
+                for task in req.tasks:
+                    cmd_key, cpu_key, to_key = _init_keys_for(task.key)
+                    fitted = fit_rwx_cpus(task.cpus, task_key=task.key)
+                    task_cpus[task.key] = fitted
+                    to_min = rwx_timeout_minutes(task.timeout_seconds)
+                    init_args.extend(
+                        [
+                            "--init",
+                            f"{cmd_key}={build_rwx_remote_line(task)}",
+                            "--init",
+                            f"{cpu_key}={fitted}",
+                            "--init",
+                            f"{to_key}={to_min}m",
+                        ]
+                    )
+                    target_args.extend(["--target", task.key])
+
+                cli_args = [
+                    rwx,
+                    "run",
+                    str(def_path),
+                    *init_args,
+                    *target_args,
+                    "--title",
+                    req.title,
+                    "--json",
+                ]
+
+            proc = subprocess.run(
+                cli_args,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            if temp_def_path is not None:
+                temp_def_path.unlink(missing_ok=True)
+                if not rwx_dir_existed and rwx_dir.is_dir():
+                    try:
+                        rwx_dir.rmdir()
+                    except OSError:
+                        pass
+
+        parsed = parse_rwx_json(proc.stdout)
+        if not parsed or not parsed.get("RunID"):
+            last_err = (
+                proc.stderr.strip().splitlines()[-1]
+                if proc.stderr.strip()
+                else f"exit {proc.returncode}"
+            )
+            raise RuntimeError(f"rwx run did not start ({last_err})")
+
+        run_id = str(parsed["RunID"])
+        run_url = str(parsed["RunURL"]) if parsed.get("RunURL") else None
+        return BurstHandle(
+            run_id=req.run_id,
+            backend=self.name,
+            target=str(req.target_config.get("target_name", "rwx")),
+            execution_id=run_id,
+            url=run_url,
+            started_at=time.time(),
+            estimated_cost_usd=self.estimate_cost_usd(
+                req.tasks, RWX_MIN_BILLED_SECONDS, req.target_config
+            ),
+            meta={
+                "task_keys": task_keys,
+                "task_cpus": task_cpus,
+                "artifacts_expected": artifacts_expected,
+            },
+        )
+
+    def poll(
+        self,
+        handle: BurstHandle,
+        cursor: Mapping[str, int],
+        target_config: Mapping[str, Any],
+    ) -> BurstPoll:
+        rwx = _rwx_bin(target_config)
+        task_keys = [str(k) for k in handle.meta.get("task_keys", ["run"])]
+        raw_cpus = handle.meta.get("task_cpus", {})
+        task_cpus: dict[str, int] = (
+            {str(k): int(v) for k, v in raw_cpus.items()} if isinstance(raw_cpus, dict) else {}
+        )
+
+        new_cursor = dict(cursor)
+        log_chunks: dict[str, str] = {}
+        tasks_out: dict[str, TaskOutcome] = {}
+        all_done = True
+
+        for tkey in task_keys:
+            res_proc = subprocess.run(
+                [rwx, "results", handle.execution_id, "--task", tkey, "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            res_json = parse_rwx_json(res_proc.stdout)
+            open_state = still_open(res_json)
+            task_done = open_state is False
+            if not task_done:
+                all_done = False
+
+            wrapper_exit_code: int | None = None
+            wrapper_exit_at: float | None = None
+
+            with tempfile.TemporaryDirectory(prefix="dop-burst-rwx-log-") as tmpdir:
+                log_proc = subprocess.run(
+                    [rwx, "logs", handle.execution_id, "--task", tkey, "--output", tmpdir],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                log_file = Path(tmpdir) / f"{tkey}.log"
+                if log_proc.returncode == 0 and log_file.is_file():
+                    raw = log_file.read_text(encoding="utf-8", errors="replace")
+                    body = extract_body_lines(raw)
+                    seen = new_cursor.get(tkey, 0)
+                    if len(body) > seen:
+                        fresh = body[seen:]
+                        if len(task_keys) > 1:
+                            # The runner takes progress lines out by their own prefix.
+                            fresh = [
+                                line if line.startswith(PROGRESS_PREFIX) else f"{tkey}: {line}"
+                                for line in fresh
+                            ]
+                        log_chunks[tkey] = "\n".join(fresh) + "\n"
+                        new_cursor[tkey] = len(body)
+                    stamped = find_stamped_exit_line(raw)
+                    if stamped is not None:
+                        wrapper_exit_code, wrapper_exit_at = stamped
+
+            tasks_out[tkey] = TaskOutcome(
+                key=tkey,
+                done=task_done,
+                exit_code=wrapper_exit_code if task_done else None,
+                wrapper_exit_code=wrapper_exit_code,
+                wrapper_exit_at=wrapper_exit_at,
+            )
+
+        measured_cost: float | None = None
+        if all_done:
+            wall = max(1.0, time.time() - handle.started_at)
+            measured_cost = round(
+                sum(
+                    estimate_task_cost_usd(task_cpus.get(tkey, 4), wall, task_key=tkey)
+                    for tkey in task_keys
+                ),
+                6,
+            )
+
+        return BurstPoll(
+            done=all_done,
+            tasks=tasks_out,
+            log_chunks=log_chunks,
+            cursor=new_cursor,
+            measured_cost_usd=measured_cost,
+        )
+
+    def fetch_artifacts(
+        self,
+        handle: BurstHandle,
+        dest_dir: Path,
+        target_config: Mapping[str, Any],
+    ) -> None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if not handle.meta.get("artifacts_expected", True):
+            return
+        rwx = _rwx_bin(target_config)
+        task_keys = [str(k) for k in handle.meta.get("task_keys", ["run"])]
+
+        for idx, tkey in enumerate(task_keys):
+            target_dir = dest_dir if idx == 0 else (dest_dir / f"task-{tkey}")
+            with tempfile.TemporaryDirectory(prefix="dop-burst-rwx-art-") as tmpdir:
+                got = subprocess.run(
+                    [
+                        rwx,
+                        "artifacts",
+                        "download",
+                        handle.execution_id,
+                        "--task",
+                        tkey,
+                        "--all",
+                        "--output",
+                        tmpdir,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                tar_path = _find_tar_file(Path(tmpdir))
+                if got.returncode == 0 and tar_path is not None:
+                    if idx == 0:
+                        (dest_dir / "log.txt").unlink(missing_ok=True)
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    with tarfile.open(tar_path, "r:*") as tar:
+                        tar.extractall(path=target_dir, filter="data")
+
+    def cancel(
+        self,
+        handle: BurstHandle,
+        target_config: Mapping[str, Any],
+    ) -> None:
+        rwx = _rwx_bin(target_config)
+        try:
+            subprocess.run(
+                [rwx, "cancel", handle.execution_id],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+__all__ = ["RwxBurstBackend", "json"]

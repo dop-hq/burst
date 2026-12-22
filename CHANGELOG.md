@@ -1,0 +1,30 @@
+# Changelog
+
+Release notes for `dop-burst` are generated from commit messages (see [CONTRIBUTING.md](CONTRIBUTING.md#commit-form) for the commit format and [AGENTS.md](AGENTS.md) for the present-tense rule).
+
+During `0.x`, minor versions may break the `burst:` policy schema, cache layout, or the provisional plugin API (`dop_burst.plugin`); every such change is noted here alongside migration guidance.
+
+## [Unreleased]
+
+### Fixed
+
+- A progress line of up to 32,000 characters is read, so a run that names several red tests keeps its live entry current. A longer one is dropped and never lands in the log.
+- A task beside another on RWX reports its progress: its `burst: progress=` lines keep their form where the log prefixes lines with the task key. `PROGRESS_PREFIX` is part of `dop_burst.plugin`.
+- A remote run with a `--label` is titled `<label> · <branch> @ <sha>` instead of by the head of its command.
+- The exit-line watchdog no longer cancels a run with several tasks 30 seconds after its first task ends, and a run without a verdict names the task and the reason as `error`. `dop-burst-local` exits `78` when unpacking or `prepare_cmd` fails before the command starts.
+
+### Added
+
+- `--status --watch` streams JSON snapshots on change, commands report progress with `burst: progress=<json>` lines (kept per task for a run with several), runs carry a `group`, and `--set-profile <name> --for <minutes>` returns to the default profile by itself.
+- `dop-burst-gcp` bills container lifetime with a 60-second minimum per task, links runs to the `logUri` Cloud Run names, rejects more than 8 vCPUs before uploading, and fails `--sync-image` when an `image_includes` pattern matches no file.
+- Remote runs appear in `--status` from bundling on with a `phase` (`bundling`, `launching`, `starting`), and a launch or polling failure exits `78` and keeps its reason as `error` in `runs-history.jsonl`, `--status --history --json`, and `--detail`. A run kept local by `--local` reports `caller asked for local`.
+- Named `burst.profiles`, runtime dial state (`~/.cache/dop/burst/policy-state.json`), `--profile`, `--policy-show`, `--set-profile`, `--next-profile`, `--set-override`, `--unset-override`, `--reset-policy`, and `DOP_BURST_PROFILE` / `DOP_BURST_CPUS` overrides.
+- Multi-unit `flock` local worker slot queue (`--workers`, `--min-workers`, `--wait-timeout-min`, `--ignore-slots`, `SLOT_WAIT_EXIT = 76`) with large-run reservation, backfill, and rolling 10-run file-scaled duration expectations (`--files-count`).
+- Operator cancellation (`79`) with `.cancel` marks for waiting local, running local, and running remote runs (`--cancel` by `run_id`, `execution_id`, or `pid`, plus `--cancel-branch` and `--reason`), and push-to-remote (`--remote [--force]`).
+- Persistent run logs, finished run history (`runs-history.jsonl`), `--status --history --json`, `--detail <id>`, finished remote content-key reuse (`--fresh`), `--prune [--days N]`, `prepare_cmd` after workspace tree verification, `image_includes` for custom GCP runner Dockerfiles, and `run.json` / `DOP_EXEC_META_FILE` merge preservation (`CONTRACT_VERSION = "1.2"`).
+
+- Core `dop-burst` workspace package (`0.1.0`) with `BurstBackend` protocol (`CONTRACT_VERSION = "1.1"`), single public plugin surface (`dop_burst.plugin`), entry-point discovery (`dop.burst.backends` and `dop.commands`), local worker slot tracking, `when-busy` / `under_minutes` / `allowed_origins` routing, 3-tier cost brake (`day_usd`, `week_usd`, `month_usd` + `in_flight_usd` + external billing hook), worktree-safe git bundling with `.rwx` exclusion and `tree.txt` verification, `DOP_BURST_MARK` orphan cleanup, 30-second exit-line watchdog, `remote.json` crash re-attachment, multi-task split verdicts, `DOP_EXEC_META_FILE` cost export, and `BACKEND_CONTRACT_CHECKS`.
+- `dop-burst-gcp` backend plugin (`dop-burst[gcp]`) targeting Google Cloud Run Jobs (Gen2 MicroVMs) with GCS base-tree caching, 3-day/30-day bucket lifecycle rules, Artifact Registry cleanup policy, least-privilege `dop-burst-runner` service account, `--setup`, and `--sync-image`.
+- `dop-burst-rwx` backend plugin (`dop-burst[rwx]`) wrapping the `rwx` CLI with Compute-Optimized sizing, 60-second minimum-billed pricing, `e2e` 8-vCPU cap, fail-closed `rwx billing usage` across month boundaries, git-index staging after patch, `unset CI`, process-substitution log tee, quoted-heredoc `--definition` wrapping, and full `.tar` artifact downloads.
+- `dop-burst-local` backend plugin (`dop-burst[isolated]`) executing bundled tasks in an isolated temporary directory for hermetic contract verification.
+- Zensical documentation site (`docs/`, `zensical.toml`), contributor guides, ADRs, and strict documentation tests (`tests/test_docs.py`).

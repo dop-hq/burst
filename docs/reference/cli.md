@@ -1,0 +1,72 @@
+# CLI
+
+`dop-burst` provides one command (`dop-burst`, mounted as `dop burst` and `dop exec` inside the `dop` platform CLI) with execution flags and management flags.
+Put `--` before the command so flags belonging to the test runner (such as `pytest -q -k foo`) pass through verbatim.
+
+## Usage
+
+```bash
+dop-burst [OPTIONS] -- <command...>
+dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
+```
+
+## Execution flags
+
+- `--when-busy`: burst remotely only when local worker slots are busy and expected local duration is at least `under_minutes`.
+- `--always`: always burst remotely unless blocked by `DOP_BURST=0`, `allowed_origins`, or the cost brake.
+- `--local`: force local execution.
+- `--target <name>`: select one named target from `policy.yaml` (required for `opt_in: true` targets).
+- `--route <name>`: select a named route from `burst.routes` (default `burst.default_route`).
+- `--profile <name>`: use one named profile from `burst.profiles` for this call.
+- `--cpus <n>`: override remote vCPU count for the primary task.
+- `--memory-gib <n>`: override remote memory in GiB for the primary task.
+- `--timeout-min <n>`: override task timeout in minutes.
+- `--workers <n>`: local worker slots needed when running locally (default `1`).
+- `--min-workers <n>`: minimum local worker slots a small run may start on rather than wait.
+- `--wait-timeout-min <n>`: maximum minutes to wait for local worker slots before exit `76` (default `60`).
+- `--ignore-slots`: run immediately without taking local worker slots.
+- `--files-count <n>`: file count for file-scaled duration expectations.
+- `--label <text>`: short run kind label recorded in run notes and history.
+- `--task-id <id>`: task or unit ID associated with the run (defaults to `DOP_TASK_ID` or `BUILD_UNIT`).
+- `--commit-run`: mark the active run note as a detached commit run.
+- `--fresh`: skip finished remote content-key reuse.
+- `--env <KEY=VAL>`: pass an environment variable to the command (repeatable).
+- `--extra-task <key:cpus:cmd>`: run an additional parallel task alongside `run` (repeatable, for example `--extra-task "e2e:8:pnpm e2e"`).
+- `--definition <path>`: wrap and run an arbitrary `.rwx` YAML definition with timeout, cleanup, watchdog, and cost brake.
+- `--init <k=v>`: pass an `--init` parameter to `--definition` (repeatable).
+- `--artifacts-out <path>`: preserve downloaded artifacts (`log.txt`, `run.json`, `tree.txt`, and custom files) in `<path>`.
+- `--dry-run`: print the route decision and cost estimate without starting the command.
+- `--policy <path>`: override the `policy.yaml` path.
+- `--quiet` / `-q`: suppress live remote stdout echo while still writing `log.txt`.
+- `--json`: emit machine-readable JSON for `--dry-run`, `--status`, or `--cost`.
+
+## Management flags
+
+- `--setup`: bootstrap cloud resources for the selected backend target (`gcp` provisions bucket, Artifact Registry, service account, and default policy).
+- `--sync-image`: build and push the runner base image (`--dockerfile <path>` supplies a custom Dockerfile).
+- `--status`: list live local and remote burst runs (`--history` appends finished runs and `--json` outputs `{"runs": [...]}` for `pult`).
+- `--status --watch`: stream one JSON snapshot per line at once, after every change, and every 5 seconds (`runs`, `policy`, `host`), until the reader closes the pipe.
+- `--detail <id>`: print Markdown details and log tail for a live or finished run by `run_id`, `execution_id`, or `pid`.
+- `--remote <id>`: push a waiting local run from the slot queue to a remote backend (`--force` bypasses route, threshold, and cost guards).
+- `--cost`: display today, 7-day, month, and in-flight spend against target limits (`--json` includes `remaining_month_usd`).
+- `--cancel <id>`: cancel a live local or remote run by `run_id`, `execution_id`, or `pid` (`--cancel-branch <branch>` cancels every live run on that branch, `--reason <text>` records why).
+- `--policy-show`: display the active profile, profile comparison table, overrides, and spend (`--json` outputs structured policy JSON).
+- `--set-profile <name>`: persist the active burst profile under `~/.cache/dop/burst/policy-state.json` (`--for <minutes>` lets the default profile return by itself).
+- `--next-profile`: cycle to the next configured profile in `burst.profiles` and print the policy.
+- `--set-override <KEY=VAL>`: persist one runtime override across every profile.
+- `--unset-override <KEY>`: remove one persisted runtime override.
+- `--reset-policy`: clear the stored profile choice and all persisted runtime overrides.
+- `--prune`: remove cached run logs and remote records older than `--days <n>` days (default `14`).
+- `--version` / `-V`: print the installed version and discovered backend plugins.
+
+## JSON output examples
+
+```json
+{
+  "place": "remote",
+  "reason": "gcp, 2 cpus / 4 GiB, est. ~$0.0174; month $0.00 / $35.00",
+  "target": "gcp-ultra",
+  "backend": "gcp",
+  "estimated_cost_usd": 0.0174
+}
+```

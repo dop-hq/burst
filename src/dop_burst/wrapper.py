@@ -1,0 +1,522 @@
+"""Remote task wrapper: process marking, timeout, orphan cleanup, and deterministic exit line."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from dop_burst.protocols import TIMEOUT_EXIT
+
+MARK_ENV = "DOP_BURST_MARK"
+ARTIFACTS_ENV = "DOP_BURST_ARTIFACTS"
+DEDICATED_ENV = "DOP_BURST_DEDICATED"
+EXIT_LINE_PREFIX = "burst: exit="
+
+_EXIT_LINE_RE = re.compile(r"^burst: exit=(-?\d+) \(body ended, (\d+) processes left")
+
+
+@dataclass(frozen=True)
+class WrappedTaskResult:
+    """Outcome of running one task through the wrapper."""
+
+    exit_code: int
+    duration_seconds: float
+    leftover_processes: list[str]
+    exit_line: str
+
+
+def format_exit_line(code: int, leftover_names: list[str]) -> str:
+    """Format the deterministic last line every wrapped task prints."""
+    unique = list(dict.fromkeys(leftover_names))
+    count = f"{len(leftover_names)} processes left"
+    suffix = f" and ended: {', '.join(unique)}" if unique else ""
+    return f"{EXIT_LINE_PREFIX}{code} (body ended, {count}{suffix})"
+
+
+def parse_exit_line(line: str) -> int | None:
+    """Extract the exit code from a wrapper exit line, or None for any other line."""
+    m = _EXIT_LINE_RE.match(line.strip())
+    return int(m.group(1)) if m else None
+
+
+def _find_marked_pids(mark: str) -> list[tuple[int, str]]:
+    """Find live Linux PIDs carrying `DOP_BURST_MARK=<mark>` in `/proc/<pid>/environ`."""
+    needle = f"{MARK_ENV}={mark}".encode()
+    self_pid = os.getpid()
+    found: list[tuple[int, str]] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return found
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if needle not in environ.split(b"\x00"):
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            comm = str(pid)
+        found.append((pid, comm))
+    return found
+
+
+def cleanup_marked_processes(mark: str, grace_seconds: float = 2.0) -> list[str]:
+    """Terminate all leftover processes carrying `DOP_BURST_MARK=<mark>`."""
+    initial = _find_marked_pids(mark)
+    if not initial:
+        return []
+    names = [comm for _, comm in initial]
+    for pid, _ in initial:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        if not _find_marked_pids(mark):
+            return names
+        time.sleep(0.1)
+    for pid, _ in _find_marked_pids(mark):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return names
+
+
+def run_wrapped_task(
+    *,
+    cmd: list[str],
+    cwd: Path,
+    artifacts_dir: Path,
+    timeout_seconds: int,
+    extra_env: dict[str, str] | None = None,
+    tree_hash: str | None = None,
+    echo_stdout: bool = True,
+    on_log_flush: Callable[[Path], None] | None = None,
+    flush_interval_seconds: float = 3.0,
+) -> WrappedTaskResult:
+    """Execute `cmd` in `cwd`, stream logs, clean up orphan processes, and write `run.json`."""
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    log_path = artifacts_dir / "log.txt"
+    mark = f"{os.getpid()}.{uuid.uuid4().hex[:10]}"
+
+    env = os.environ.copy()
+    env.pop("CI", None)
+    env[MARK_ENV] = mark
+    env[ARTIFACTS_ENV] = str(artifacts_dir)
+    env[DEDICATED_ENV] = "1"
+    if extra_env:
+        env.update(extra_env)
+
+    started = time.monotonic()
+    exit_code = 1
+    stop_flush = threading.Event()
+
+    def _flusher() -> None:
+        if on_log_flush is None:
+            return
+        while not stop_flush.wait(flush_interval_seconds):
+            try:
+                on_log_flush(log_path)
+            except Exception:
+                pass
+
+    flush_thread = threading.Thread(target=_flusher, daemon=True)
+    if on_log_flush is not None:
+        flush_thread.start()
+
+    leftovers: list[str] = []
+    try:
+        with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+            def _pump() -> None:
+                assert proc.stdout is not None
+                for raw_line in iter(proc.stdout.readline, b""):
+                    text = raw_line.decode("utf-8", errors="replace")
+                    log_fh.write(text)
+                    log_fh.flush()
+                    if echo_stdout:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+
+            pump_thread = threading.Thread(target=_pump, daemon=True)
+            pump_thread.start()
+
+            try:
+                exit_code = proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                exit_code = TIMEOUT_EXIT
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.wait(timeout=2.0)
+
+            # Kill marked orphans BEFORE joining pump_thread so detached children holding
+            # the stdout pipe open cannot hang the pump indefinitely.
+            leftovers = cleanup_marked_processes(mark)
+            pump_thread.join(timeout=3.0)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+            line = format_exit_line(exit_code, leftovers)
+            log_fh.write(f"{line}\n")
+            log_fh.flush()
+            if echo_stdout:
+                sys.stdout.write(f"{line}\n")
+                sys.stdout.flush()
+    finally:
+        stop_flush.set()
+        if on_log_flush is not None:
+            flush_thread.join(timeout=2.0)
+            try:
+                on_log_flush(log_path)
+            except Exception:
+                pass
+
+    duration = round(time.monotonic() - started, 3)
+    run_json_path = artifacts_dir / "run.json"
+    existing_meta: dict[str, object] = {}
+    if run_json_path.is_file():
+        try:
+            loaded = json.loads(run_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_meta = loaded
+        except Exception:
+            existing_meta = {}
+    run_meta = {
+        **existing_meta,
+        "exit_code": exit_code,
+        "duration_seconds": duration,
+        "tree": tree_hash if tree_hash is not None else existing_meta.get("tree"),
+        "leftover_processes": leftovers,
+    }
+    run_json_path.write_text(
+        json.dumps(run_meta, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return WrappedTaskResult(
+        exit_code=exit_code,
+        duration_seconds=duration,
+        leftover_processes=leftovers,
+        exit_line=format_exit_line(exit_code, leftovers),
+    )
+
+
+def build_wrapper_script() -> str:
+    """Return a standalone Python 3 script for workspace unpack and wrapped task execution."""
+    return '''#!/usr/bin/env python3
+"""Standalone dop-burst runner helper (Python 3 stdlib only)."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+MARK_ENV = "DOP_BURST_MARK"
+ARTIFACTS_ENV = "DOP_BURST_ARTIFACTS"
+DEDICATED_ENV = "DOP_BURST_DEDICATED"
+EXIT_LINE_PREFIX = "burst: exit="
+TIMEOUT_EXIT = 124
+
+
+def format_exit_line(code: int, names: list[str]) -> str:
+    unique = list(dict.fromkeys(names))
+    count = f"{len(names)} processes left"
+    suffix = f" and ended: {', '.join(unique)}" if unique else ""
+    return f"{EXIT_LINE_PREFIX}{code} (body ended, {count}{suffix})"
+
+
+def find_marked_pids(mark: str) -> list[tuple[int, str]]:
+    needle = f"{MARK_ENV}={mark}".encode()
+    self_pid = os.getpid()
+    found: list[tuple[int, str]] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return found
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == self_pid:
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if needle not in environ.split(b"\\x00"):
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            comm = str(pid)
+        found.append((pid, comm))
+    return found
+
+
+def cleanup_marked(mark: str, grace: float = 2.0) -> list[str]:
+    initial = find_marked_pids(mark)
+    if not initial:
+        return []
+    names = [c for _, c in initial]
+    for pid, _ in initial:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not find_marked_pids(mark):
+            return names
+        time.sleep(0.1)
+    for pid, _ in find_marked_pids(mark):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return names
+
+
+def safe_extract(archive: Path, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        for m in members:
+            target = (dest_resolved / m.name).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise RuntimeError(f"unsafe tar path: {m.name}")
+            if m.issym():
+                link_t = (target.parent / m.linkname).resolve()
+                if link_t != dest_resolved and dest_resolved not in link_t.parents:
+                    raise RuntimeError(f"unsafe symlink: {m.name}")
+        tar.extractall(path=dest_resolved, members=members, filter="tar")
+
+
+def unpack_workspace(
+    work_dir: Path,
+    artifacts_dir: Path,
+    base_archive: Path | None,
+    overlay_archive: Path | None,
+    deleted_paths: list[str],
+    expected_tree: str,
+) -> str:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    if base_archive and base_archive.is_file():
+        safe_extract(base_archive, work_dir)
+    dest_resolved = work_dir.resolve()
+    for rel in deleted_paths:
+        target = (dest_resolved / rel).resolve()
+        if target == dest_resolved or dest_resolved not in target.parents:
+            raise RuntimeError(f"unsafe delete path: {rel}")
+        if target.is_symlink() or target.is_file():
+            target.unlink(missing_ok=True)
+        elif target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+    if overlay_archive and overlay_archive.is_file():
+        safe_extract(overlay_archive, work_dir)
+    subprocess.run(["git", "init", "-q"], cwd=str(work_dir), check=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(work_dir), check=True)
+    subprocess.run(
+        ["git", "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ".rwx"],
+        cwd=str(work_dir),
+        check=False,
+    )
+    actual = subprocess.check_output(["git", "write-tree"], cwd=str(work_dir), text=True).strip()
+    (artifacts_dir / "tree.txt").write_text(f"{actual}\\n", encoding="utf-8")
+    if expected_tree and actual != expected_tree:
+        raise RuntimeError(f"tree mismatch: expected {expected_tree}, got {actual}")
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=dop-burst",
+            "-c",
+            "user.email=burst@dop.local",
+            "commit",
+            "-q",
+            "-m",
+            "dop-burst snapshot",
+            "--allow-empty",
+        ],
+        cwd=str(work_dir),
+        check=True,
+    )
+    return actual
+
+
+def run_prepare_cmd(cmd: list[str], cwd: Path, extra_env: dict[str, str] | None = None) -> None:
+    if not cmd:
+        return
+    env = os.environ.copy()
+    env.pop("CI", None)
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(cmd, cwd=str(cwd), env=env, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"prepare_cmd failed with exit code {proc.returncode}")
+
+
+def run_task(
+    *,
+    cmd: list[str],
+    cwd: Path,
+    artifacts_dir: Path,
+    timeout_seconds: int,
+    extra_env: dict[str, str],
+    tree_hash: str,
+    on_flush=None,
+) -> dict[str, object]:
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    log_path = artifacts_dir / "log.txt"
+    mark = f"{os.getpid()}.{uuid.uuid4().hex[:10]}"
+    env = os.environ.copy()
+    env.pop("CI", None)
+    env[MARK_ENV] = mark
+    env[ARTIFACTS_ENV] = str(artifacts_dir)
+    env[DEDICATED_ENV] = "1"
+    env.update(extra_env)
+
+    started = time.monotonic()
+    exit_code = 1
+    leftovers: list[str] = []
+    stop_flush = threading.Event()
+
+    def _flusher() -> None:
+        if on_flush is None:
+            return
+        while not stop_flush.wait(3.0):
+            try:
+                on_flush(log_path)
+            except Exception:
+                pass
+
+    t_flush = threading.Thread(target=_flusher, daemon=True)
+    if on_flush is not None:
+        t_flush.start()
+
+    try:
+        with log_path.open("a", encoding="utf-8", buffering=1) as lf:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+            def _pump() -> None:
+                assert proc.stdout is not None
+                for raw in iter(proc.stdout.readline, b""):
+                    text = raw.decode("utf-8", errors="replace")
+                    lf.write(text)
+                    lf.flush()
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+
+            t_pump = threading.Thread(target=_pump, daemon=True)
+            t_pump.start()
+            try:
+                exit_code = proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                exit_code = TIMEOUT_EXIT
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.wait(timeout=2.0)
+            leftovers = cleanup_marked(mark)
+            t_pump.join(timeout=3.0)
+            if proc.stdout:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            line = format_exit_line(exit_code, leftovers)
+            lf.write(f"{line}\\n")
+            lf.flush()
+            sys.stdout.write(f"{line}\\n")
+            sys.stdout.flush()
+    finally:
+        stop_flush.set()
+        if on_flush is not None:
+            t_flush.join(timeout=2.0)
+            try:
+                on_flush(log_path)
+            except Exception:
+                pass
+
+    duration = round(time.monotonic() - started, 3)
+    run_json_path = artifacts_dir / "run.json"
+    existing_meta: dict[str, object] = {}
+    if run_json_path.is_file():
+        try:
+            loaded = json.loads(run_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_meta = loaded
+        except Exception:
+            existing_meta = {}
+    meta = {
+        **existing_meta,
+        "exit_code": exit_code,
+        "duration_seconds": duration,
+        "tree": tree_hash if tree_hash else existing_meta.get("tree"),
+        "leftover_processes": leftovers,
+    }
+    run_json_path.write_text(json.dumps(meta, indent=2) + "\\n", encoding="utf-8")
+    return meta
+'''

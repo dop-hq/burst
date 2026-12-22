@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dop-burst"
+version = "0.1.0"
+description = "Remote execution and cloud-bursting runner for the Deterministic Orchestration Platform (dop)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "typer>=0.15",
+    "rich>=13.9",
+]
+
+[project.optional-dependencies]
+gcp = ["dop-burst-gcp"]
+isolated = ["dop-burst-local"]
+rwx = ["dop-burst-rwx"]
+all = ["dop-burst-gcp", "dop-burst-local", "dop-burst-rwx"]
+
+[dependency-groups]
+dev = [
+    "dop-burst-gcp",
+    "dop-burst-local",
+    "dop-burst-rwx",
+    "pytest>=8.3",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-pyyaml>=6.0",
+]
+docs = [
+    "mkdocstrings-python==2.0.11",
+    "zensical==0.1.6",
+]
+
+[project.scripts]
+dop-burst = "dop_burst.cli:main"
+
+[project.entry-points."dop.commands"]
+burst = "dop_burst.cli:app"
+exec = "dop_burst.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dop_burst"]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+dop-burst-gcp = { workspace = true }
+dop-burst-local = { workspace = true }
+dop-burst-rwx = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = [
+    "tests",
+    "packages/dop-burst-gcp/tests",
+    "packages/dop-burst-local/tests",
+    "packages/dop-burst-rwx/tests",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = [
+    "src",
+    "packages/dop-burst-gcp/src",
+    "packages/dop-burst-local/src",
+    "packages/dop-burst-rwx/src",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+strict = true
+files = [
+    "src",
+    "packages/dop-burst-gcp/src",
+    "packages/dop-burst-local/src",
+    "packages/dop-burst-rwx/src",
+]
