@@ -20,8 +20,8 @@
 Each backend is its own distribution under `packages/`, installed through extras of `dop-burst` (`gcp`, `rwx`, `isolated`, or `all`):
 
 ```bash
-uv tool install "dop-burst[all]"          # core plus gcp, rwx, and isolated backends
-uv tool install "dop-burst[gcp]"          # Google Cloud Run Jobs backend only
+uv tool install "dop-burst[all] @ git+https://github.com/dop-hq/burst"          # core plus gcp, rwx, and isolated backends
+uv tool install "dop-burst[gcp] @ git+https://github.com/dop-hq/burst"          # Google Cloud Run Jobs backend only
 uv sync --group docs                      # editable workspace plus docs build tools
 ```
 
