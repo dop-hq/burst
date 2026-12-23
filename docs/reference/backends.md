@@ -18,7 +18,8 @@ A task that asks for more than 8 vCPUs fails before anything is uploaded.
 `gcp-spot` runs each task as a Cloud Batch job on a Spot VM of its own, with the runner image, bucket and service account of `gcp`, up to 60 vCPUs.
 A VM takes longer to start than a Cloud Run Job (boot and image pull).
 
-- **Why Batch:** a Batch job creates its VM, runs the container, retries a preempted task and deletes the VM by itself; driving GCE Spot VMs directly would need all of that in the backend. A Spot VM takes longer to start than a Cloud Run Job and is billed while it exists.
+- **Why Batch:** a Batch job creates its VM, runs the container, retries a preempted task and deletes the VM by itself; driving GCE Spot VMs directly would need all of that in the backend.
+- **Start-up:** a Spot VM takes longer to start than a Cloud Run Job and is billed while it exists.
 - **Start deadline:** a job still waiting for a VM after `start_timeout_minutes` (default `10`) is cancelled and the run exits `78`.
 - **Options:** `machine_type` (default `c3d-highcpu-<cpus>`), `preempt_retries` (default `1`), `usd_per_vcpu_second` (default `0.0000075`) and `usd_per_gib_second` (default `0.000001`), besides `project`, `region`, `bucket`, `repo`, `image_tag` and `prepare_cmd`.
 - **Preemption:** a preempted task is started again `preempt_retries` times; when the last attempt is preempted too, the run exits `78` with the reason, never with the command's exit code.
