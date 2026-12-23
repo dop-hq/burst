@@ -25,6 +25,7 @@ Configure your targets (for example `project`, `region`, and `bucket` for GCP) i
 - `small_least`: minimum local worker slots a small run may start on rather than wait (default `2`).
 - `targets`: mapping of target name to target configuration.
 - `routes`: mapping of route name to `{mode, prefer}`.
+- `split`: mapping of target name to a positive whole share of the remote runs, such as `{gcp-ultra: 2, rwx-reserve: 1}` (default `{}`, the `prefer` order alone decides).
 
 ## Target keys (`burst.targets.<name>`)
 
@@ -89,7 +90,6 @@ burst:
         image_tag: base
     rwx-reserve:
       backend: rwx
-      opt_in: true
       cpus: 8
       limits:
         day_usd: 5.0
@@ -98,5 +98,10 @@ burst:
   routes:
     default:
       mode: when-busy
-      prefer: [gcp-ultra]
+      prefer: [gcp-ultra, rwx-reserve]
+  split:
+    gcp-ultra: 2
+    rwx-reserve: 1
 ```
+
+A target takes part in the split only when the route lists it and it is not `opt_in`; see [Routing and cost](routing.md#split).

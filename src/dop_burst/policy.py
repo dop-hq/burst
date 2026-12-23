@@ -12,7 +12,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -114,6 +114,7 @@ class BurstPolicy(BaseModel):
     small_least: int = Field(default=2, ge=1)
     targets: dict[str, TargetPolicy] = Field(default_factory=dict)
     routes: dict[str, BurstRoute] = Field(default_factory=dict)
+    split: dict[str, Annotated[int, Field(ge=1)]] = Field(default_factory=dict)
 
 
 class PolicyState(BaseModel):

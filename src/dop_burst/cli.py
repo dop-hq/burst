@@ -459,6 +459,7 @@ def _policy_payload(
         "workers": pol.workers,
         "parts": pol.parts,
         "routes": {k: v.model_dump() for k, v in pol.routes.items()},
+        "split": pol.split,
         "targets": _targets_cost(pol, cache_dir),
     }
 
@@ -511,6 +512,9 @@ def _print_policy_show(
         f"- **Local budget:** `{pol.local_workers}` workers · `small_least={pol.small_least}` · "
         f"`under_minutes={pol.under_minutes}`"
     )
+    if pol.split:
+        split_txt = " : ".join(f"`{name}` {share}" for name, share in pol.split.items())
+        lines.append(f"- **Remote split:** {split_txt}")
     if eff.overrides:
         ov_txt = ", ".join(f"`{k}={v}`" for k, v in sorted(eff.overrides.items()))
         lines.append(f"- **Overrides:** {ov_txt}")

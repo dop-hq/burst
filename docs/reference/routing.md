@@ -32,6 +32,15 @@ flowchart TD
    - Cost brake: `spent + in_flight_usd + estimated_cost_usd` must stay within `day_usd`, `week_usd`, and `month_usd`.
 5. When no target qualifies, `dop-burst` falls back to local execution and prints every rejection reason on the route line.
 
+## Split
+
+`split` spreads remote runs over several targets by share instead of sending all to the first of `route.prefer`.
+Before the guards run, the split targets among the candidates are ordered by how far each is below its share, counted over the last `sum(shares) - 1` remote runs (finished ones, failed ones included, and live ones).
+A target the guards reject drops out for that run and the next takes it; a target that had all runs for a while is not caught up on afterwards.
+The share counts runs, not dollars, and `--target` bypasses it while the run still counts.
+Runs decided at the same moment can pick the same target.
+A repeated run over identical content reuses or re-attaches to an earlier remote run only on the target it is sent to.
+
 ## Local worker slots
 
 Active runs write a PID-stamped JSON note to `~/.cache/dop/burst/runs/<run-id>.json` and remove it on exit.

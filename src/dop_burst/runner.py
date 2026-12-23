@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import signal
@@ -66,6 +67,7 @@ from dop_burst.slots import (
     logs_dir,
     read_cancel_mark,
     read_expected_seconds,
+    read_finished_runs,
     read_push_mark,
     record_finished_run,
     record_wall_seconds,
@@ -267,6 +269,43 @@ def _merge_external_cost(
     )
 
 
+def _split_order(
+    policy: BurstPolicy,
+    candidates: list[str],
+    cache_dir: Path,
+) -> list[str]:
+    """Order the targets of `burst.split` by how far each is below its share.
+
+    Only the last `sum(shares) - 1` remote runs count, so a target that was skipped or
+    had all runs for a while is not caught up on. The other candidates keep their place.
+    """
+    shares = {
+        name: policy.split[name]
+        for name in candidates
+        if name in policy.split and name in policy.targets and not policy.targets[name].opt_in
+    }
+    if len(shares) < 2:
+        return candidates
+    divisor = math.gcd(*shares.values())
+    shares = {name: share // divisor for name, share in shares.items()}
+    total = sum(shares.values())
+
+    started: dict[str, tuple[float, str]] = {}
+    for done in read_finished_runs(cache_dir):
+        if done.mode == "remote" and done.target in shares:
+            started[done.run_id] = (done.started_at, done.target)
+    for live in list_active_runs(cache_dir):
+        if live.mode == "remote" and live.target in shares:
+            started[live.run_id] = (live.started_at, live.target)
+    recent = [target for _, target in sorted(started.values())][-(total - 1) :]
+
+    def _deficit(name: str) -> float:
+        return shares[name] * (len(recent) + 1) / total - recent.count(name)
+
+    ranked = iter(sorted((n for n in candidates if n in shares), key=_deficit, reverse=True))
+    return [next(ranked) if name in shares else name for name in candidates]
+
+
 def decide_route(
     *,
     policy: BurstPolicy,
@@ -352,6 +391,8 @@ def decide_route(
         candidate_names = list(route.prefer)
     else:
         candidate_names = list(policy.targets.keys())
+    if target_override is None:
+        candidate_names = _split_order(policy, candidate_names, cache_dir)
 
     if not candidate_names:
         return RouteDecision(place="local", reason="no burst targets configured")

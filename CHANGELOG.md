@@ -15,6 +15,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Added
 
+- `burst.split` sets the share of remote runs per target; without it the `prefer` order decides alone.
 - `--status --watch` streams JSON snapshots on change, commands report progress with `burst: progress=<json>` lines (kept per task for a run with several), runs carry a `group`, and `--set-profile <name> --for <minutes>` returns to the default profile by itself.
 - `dop-burst-gcp` bills container lifetime with a 60-second minimum per task, links runs to the `logUri` Cloud Run names, rejects more than 8 vCPUs before uploading, and fails `--sync-image` when an `image_includes` pattern matches no file.
 - Remote runs appear in `--status` from bundling on with a `phase` (`bundling`, `launching`, `starting`), and a launch or polling failure exits `78` and keeps its reason as `error` in `runs-history.jsonl`, `--status --history --json`, and `--detail`. A run kept local by `--local` reports `caller asked for local`.
