@@ -7,7 +7,13 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from dop_burst.plugin import BurstJobRequest, TaskSpec
+from dop_burst.plugin import (
+    BurstHandle,
+    BurstJobRequest,
+    BurstPoll,
+    TaskOutcome,
+    TaskSpec,
+)
 from dop_burst_gcp.auth import TokenProvider
 from dop_burst_gcp.backend import GcpBurstBackend, _extract_opts
 from dop_burst_gcp.batch import PREEMPTED_EXIT, BatchClient
@@ -20,6 +26,9 @@ USD_PER_VCPU_SECOND = 0.0000075
 USD_PER_GIB_SECOND = 0.000001
 # A VM is billed while it boots and pulls the image, which the run duration leaves out
 BOOT_SECONDS = 90.0
+# A job that finds no Spot capacity would wait forever
+START_TIMEOUT_MINUTES = 10.0
+_NOT_STARTED = frozenset({"QUEUED", "SCHEDULED"})
 MAX_CPUS = 60
 _ENTRY = (
     'CLOUD_RUN_TASK_INDEX="$BATCH_TASK_INDEX" exec python3 /opt/dop-burst/container_entry.py'
@@ -42,6 +51,29 @@ class GcpSpotBurstBackend(GcpBurstBackend):
     ) -> None:
         super().__init__(token_provider=token_provider, gcs=gcs)
         self._run = batch or BatchClient(self._tokens)
+
+    def poll(
+        self,
+        handle: BurstHandle,
+        cursor: Mapping[str, int],
+        target_config: Mapping[str, Any],
+    ) -> BurstPoll:
+        polled = super().poll(handle, cursor, target_config)
+        minutes = float(target_config.get("start_timeout_minutes", START_TIMEOUT_MINUTES))
+        if polled.done or time.time() - handle.started_at < minutes * 60:
+            return polled
+        if self._run.get_execution(handle.execution_id).get("state") not in _NOT_STARTED:
+            return polled
+        self.cancel(handle, target_config)
+        reason = f"no Spot VM started within {minutes:g} minutes"
+        return BurstPoll(
+            done=True,
+            failed_infrastructure=True,
+            infra_error=reason,
+            tasks={key: TaskOutcome(key=key, done=True, error=reason) for key in polled.tasks},
+            cursor=polled.cursor,
+            measured_cost_usd=0.0,
+        )
 
     def _task_cost(
         self, cpus: int, memory_gib: int, seconds: float, target_config: Mapping[str, Any]

@@ -197,18 +197,29 @@ def setup_gcp(
         ]
     )
 
-    # Spot runs: the VM's own account reports to Batch and pulls the image
-    for role in ("roles/batch.agentReporter", "roles/artifactregistry.reader"):
-        _run_gcloud(
-            [
-                "projects",
-                "add-iam-policy-binding",
-                project,
-                f"--member=serviceAccount:{sa_email}",
-                f"--role={role}",
-                "--condition=None",
-            ]
-        )
+    # Spot runs: the VM's own account reports to Batch and pulls the image of this one repo
+    _run_gcloud(
+        [
+            "projects",
+            "add-iam-policy-binding",
+            project,
+            f"--member=serviceAccount:{sa_email}",
+            "--role=roles/batch.agentReporter",
+            "--condition=None",
+        ]
+    )
+    _run_gcloud(
+        [
+            "artifacts",
+            "repositories",
+            "add-iam-policy-binding",
+            repo,
+            f"--location={region}",
+            f"--project={project}",
+            f"--member=serviceAccount:{sa_email}",
+            "--role=roles/artifactregistry.reader",
+        ]
+    )
 
     target_policy_path = policy_path or (Path.home() / ".config" / "dop" / "policy.yaml")
     if not target_policy_path.is_file():

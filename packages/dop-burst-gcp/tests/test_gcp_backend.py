@@ -14,7 +14,7 @@ import pytest
 from dop_burst.bundle import create_workspace_bundle
 from dop_burst.plugin import BurstJobRequest, TaskSpec
 from dop_burst_gcp.backend import GcpBurstBackend
-from dop_burst_gcp.batch import execution_from_job
+from dop_burst_gcp.batch import execution_from_job, preempted_tasks
 from dop_burst_gcp.cloud_run import CloudRunClient
 from dop_burst_gcp.image import _copy_image_includes
 from dop_burst_gcp.pricing import cost_for
@@ -380,19 +380,29 @@ def test_spot_runs_sixteen_cpus_on_a_spot_vm_and_reports_preemption(tmp_path: Pa
     assert job["taskGroups"][0]["taskSpec"]["computeResource"]["cpuMilli"] == 16000
 
     gcs.upload_bytes("b", "runs/20261223-r1/artifacts/result-run.json", b'{"exit_code": 1}')
-    batch.execution = {"completionTime": "x", "billedSeconds": 100.0, "failureReason": "preempted"}
+    batch.execution = {"completionTime": "x", "billedSeconds": 100.0, "preemptedTasks": [0]}
     poll = backend.poll(handle, {}, cfg)
     assert poll.failed_infrastructure
-    assert poll.infra_error == "preempted"
+    assert poll.infra_error == "the Spot VM was preempted"
     assert poll.tasks["run"].exit_code is None
 
+    batch.execution = {"state": "QUEUED"}
+    assert not backend.poll(handle, {}, cfg).done
+    stuck = backend.poll(handle, {}, {**cfg, "start_timeout_minutes": 0})
+    assert stuck.done
+    assert stuck.failed_infrastructure
+    assert "no Spot VM started" in str(stuck.infra_error)
 
-def test_a_batch_job_counts_as_preempted_only_when_the_last_exit_is_the_preemption() -> None:
-    def job(*codes: int) -> dict[str, Any]:
+
+def test_only_the_task_whose_last_exit_is_the_preemption_is_lost() -> None:
+    def task(index: int, *codes: int) -> dict[str, Any]:
         events = [{"description": f"Task failed with exit code {code}."} for code in codes]
-        return {"status": {"state": "FAILED", "runDuration": "12.5s", "statusEvents": events}}
+        return {
+            "name": f"projects/p/jobs/j/taskGroups/group0/tasks/{index}",
+            "status": {"state": "FAILED", "statusEvents": events},
+        }
 
-    assert execution_from_job(job(50001))["failureReason"]
-    assert "failureReason" not in execution_from_job(job(50001, 1))
-    assert execution_from_job(job(1))["billedSeconds"] == 12.5
+    assert preempted_tasks([task(0, 50001, 1), task(1, 50001)]) == [1]
+    done = {"status": {"state": "SUCCEEDED", "runDuration": "12.5s"}}
+    assert execution_from_job(done)["billedSeconds"] == 12.5
     assert "completionTime" not in execution_from_job({"status": {"state": "RUNNING"}})

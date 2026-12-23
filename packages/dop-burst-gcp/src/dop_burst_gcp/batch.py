@@ -65,28 +65,45 @@ class BatchClient:
 
     def get_execution(self, name: str) -> dict[str, Any]:
         """The job in the shape the backend's poll reads."""
-        return execution_from_job(self._request_json("GET", f"{BATCH_API_BASE}/{name}"))
+        job = self._request_json("GET", f"{BATCH_API_BASE}/{name}")
+        execution = execution_from_job(job)
+        if "completionTime" in execution:
+            listed = self._request_json("GET", f"{BATCH_API_BASE}/{name}/taskGroups/group0/tasks")
+            execution["preemptedTasks"] = preempted_tasks(listed.get("tasks") or [])
+        return execution
 
     def cancel_execution(self, name: str) -> dict[str, Any]:
         return self._request_json("POST", f"{BATCH_API_BASE}/{name}:cancel", {})
 
 
+def _preempted(status: dict[str, Any]) -> bool:
+    """Whether the last exit code the status names is the preemption."""
+    codes = [
+        int(match.group(1))
+        for event in status.get("statusEvents") or []
+        for match in _EXIT_CODE.finditer(str(event.get("description", "")))
+    ]
+    return status.get("state") == "FAILED" and bool(codes) and codes[-1] == PREEMPTED_EXIT
+
+
+def preempted_tasks(tasks: list[dict[str, Any]]) -> list[int]:
+    """Indexes of the tasks whose last attempt the preemption ended."""
+    return [
+        int(str(task.get("name", "")).rsplit("/", 1)[-1])
+        for task in tasks
+        if _preempted(task.get("status") or {})
+    ]
+
+
 def execution_from_job(job: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
-    """Map a Batch job to `billedSeconds`, `completionTime` and `failureReason`."""
+    """Map a Batch job to `state`, `billedSeconds` and `completionTime`."""
     status = job.get("status") or {}
     state = str(status.get("state", ""))
-    execution: dict[str, Any] = {"name": job.get("name")}
+    execution: dict[str, Any] = {"name": job.get("name"), "state": state}
     if state not in _FINAL_STATES:
         return execution
     execution["completionTime"] = now if now is not None else job.get("updateTime") or time.time()
     raw_duration = str(status.get("runDuration", "")).removesuffix("s")
     if raw_duration:
         execution["billedSeconds"] = float(raw_duration)
-    codes = [
-        int(match.group(1))
-        for event in status.get("statusEvents") or []
-        for match in _EXIT_CODE.finditer(str(event.get("description", "")))
-    ]
-    if state == "FAILED" and codes and codes[-1] == PREEMPTED_EXIT:
-        execution["failureReason"] = "the Spot VM was preempted"
     return execution

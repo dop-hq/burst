@@ -258,8 +258,9 @@ class GcpBurstBackend:
         failed_infra = False
 
         if completed:
-            lost = str(execution.get("failureReason") or "")
-            for tkey in task_keys:
+            preempted = execution.get("preemptedTasks") or []
+            for index, tkey in enumerate(task_keys):
+                lost = "the Spot VM was preempted" if index in preempted else ""
                 # a result a preempted runner wrote is no verdict of the command
                 raw_res = None if lost else self._gcs.download_bytes(
                     bucket, f"runs/{handle.run_id}/artifacts/result-{tkey}.json"
