@@ -70,6 +70,8 @@ class GcpBurstBackend:
 
     name = "gcp"
     contract_version = CONTRACT_VERSION
+    max_cpus = MAX_CPUS
+    compute = "Cloud Run"
 
     def __init__(
         self,
@@ -80,7 +82,7 @@ class GcpBurstBackend:
     ) -> None:
         self._tokens: TokenProvider = token_provider or GcloudTokenProvider()
         self._gcs = gcs or GcsClient(self._tokens)
-        self._run = cloud_run or CloudRunClient(self._tokens)
+        self._run: Any = cloud_run or CloudRunClient(self._tokens)
 
     def estimate_cost_usd(
         self,
@@ -124,14 +126,10 @@ class GcpBurstBackend:
     def start(self, req: BurstJobRequest) -> BurstHandle:
         project, region, bucket, repo, tag = _extract_opts(req.target_config)
         max_cpus = max(t.cpus for t in req.tasks)
-        if max_cpus > MAX_CPUS:
-            raise ValueError(f"Cloud Run allows at most {MAX_CPUS} vCPUs per task, got {max_cpus}")
-        image_uri = req.image or str(
-            req.target_config.get("image") or image_uri_for(project, region, repo, tag)
-        )
-        sa_email = str(
-            req.target_config.get("service_account") or runner_service_account_email(project)
-        )
+        if max_cpus > self.max_cpus:
+            raise ValueError(
+                f"{self.compute} allows at most {self.max_cpus} vCPUs per task, got {max_cpus}"
+            )
 
         base_object: str | None = None
         if req.bundle.base_sha is not None:
@@ -172,47 +170,61 @@ class GcpBurstBackend:
 
         max_mem = max(t.memory_gib for t in req.tasks)
         max_timeout = max(t.timeout_seconds for t in req.tasks)
-        job_id = _job_id_for(max_cpus, max_mem, tag)
-
-        self._run.ensure_job(
-            project=project,
-            region=region,
-            job_id=job_id,
-            image=image_uri,
-            cpus=max_cpus,
-            memory_gib=max_mem,
-            service_account=sa_email,
-            default_timeout_seconds=max_timeout,
-        )
-
-        exec_name, console_url = self._run.run_job(
-            project=project,
-            region=region,
-            job_id=job_id,
-            task_count=len(req.tasks),
-            timeout_seconds=max_timeout,
-            env_vars={
-                "DOP_BURST_BUCKET": bucket,
-                "DOP_BURST_RUN_ID": req.run_id,
-            },
-        )
+        execution_id, console_url, meta = self._launch(req, max_cpus, max_mem, max_timeout)
 
         return BurstHandle(
             run_id=req.run_id,
             backend=self.name,
             target=str(req.target_config.get("target_name", "gcp")),
-            execution_id=exec_name,
+            execution_id=execution_id,
             url=console_url,
             started_at=time.time(),
             estimated_cost_usd=self.estimate_cost_usd(req.tasks, 60.0, req.target_config),
             meta={
                 "bucket": bucket,
-                "job_id": job_id,
+                **meta,
                 "task_keys": [t.key for t in req.tasks],
                 "cpus": max_cpus,
                 "memory_gib": max_mem,
             },
         )
+
+    def _launch(
+        self, req: BurstJobRequest, cpus: int, memory_gib: int, timeout_seconds: int
+    ) -> tuple[str, str | None, dict[str, Any]]:
+        """Start the uploaded run; return its execution id, console URL and handle meta."""
+        project, region, bucket, repo, tag = _extract_opts(req.target_config)
+        image_uri = req.image or str(
+            req.target_config.get("image") or image_uri_for(project, region, repo, tag)
+        )
+        sa_email = str(
+            req.target_config.get("service_account") or runner_service_account_email(project)
+        )
+        job_id = _job_id_for(cpus, memory_gib, tag)
+        self._run.ensure_job(
+            project=project,
+            region=region,
+            job_id=job_id,
+            image=image_uri,
+            cpus=cpus,
+            memory_gib=memory_gib,
+            service_account=sa_email,
+            default_timeout_seconds=timeout_seconds,
+        )
+        execution_id, console_url = self._run.run_job(
+            project=project,
+            region=region,
+            job_id=job_id,
+            task_count=len(req.tasks),
+            timeout_seconds=timeout_seconds,
+            env_vars={"DOP_BURST_BUCKET": bucket, "DOP_BURST_RUN_ID": req.run_id},
+        )
+        return execution_id, console_url, {"job_id": job_id}
+
+    def _task_cost(
+        self, cpus: int, memory_gib: int, seconds: float, target_config: Mapping[str, Any]
+    ) -> float:
+        return cost_for(cpus, memory_gib, seconds)
 
     def poll(
         self,
@@ -246,8 +258,10 @@ class GcpBurstBackend:
         failed_infra = False
 
         if completed:
+            lost = str(execution.get("failureReason") or "")
             for tkey in task_keys:
-                raw_res = self._gcs.download_bytes(
+                # a result a preempted runner wrote is no verdict of the command
+                raw_res = None if lost else self._gcs.download_bytes(
                     bucket, f"runs/{handle.run_id}/artifacts/result-{tkey}.json"
                 )
                 if raw_res is not None:
@@ -264,9 +278,15 @@ class GcpBurstBackend:
                     )
                 else:
                     failed_infra = True
-                    infra_error = f"missing result-{tkey}.json after execution completed"
+                    infra_error = lost or f"missing result-{tkey}.json after execution completed"
                     tasks_out[tkey] = TaskOutcome(key=tkey, done=True, error=infra_error)
-            per_task = cost_for(cpus, mem, _billed_seconds(execution, handle.started_at))
+            billed = execution.get("billedSeconds")
+            seconds = (
+                float(billed)
+                if billed is not None
+                else _billed_seconds(execution, handle.started_at)
+            )
+            per_task = self._task_cost(cpus, mem, seconds, target_config)
             measured_cost = round(per_task * len(task_keys), 6)
         else:
             for tkey in task_keys:

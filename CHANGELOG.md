@@ -15,6 +15,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Added
 
+- A `gcp-spot` backend runs each task as a Cloud Batch job on a Spot VM, up to 60 vCPUs, with the Cloud Run runner image; a preempted task is retried once and otherwise exits `78`. `--setup` enables the Batch and Compute APIs and grants the runner account what a VM needs.
 - `burst.split` sets the share of remote runs per target; without it the `prefer` order decides alone.
 - `--status --watch` streams JSON snapshots on change, commands report progress with `burst: progress=<json>` lines (kept per task for a run with several), runs carry a `group`, and `--set-profile <name> --for <minutes>` returns to the default profile by itself.
 - `dop-burst-gcp` bills container lifetime with a 60-second minimum per task, links runs to the `logUri` Cloud Run names, rejects more than 8 vCPUs before uploading, and fails `--sync-image` when an `image_includes` pattern matches no file.

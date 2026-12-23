@@ -15,6 +15,8 @@ REQUIRED_APIS = (
     "storage.googleapis.com",
     "iam.googleapis.com",
     "logging.googleapis.com",
+    "batch.googleapis.com",
+    "compute.googleapis.com",
 )
 
 BUCKET_LIFECYCLE = {
@@ -194,6 +196,19 @@ def setup_gcp(
             "--condition=None",
         ]
     )
+
+    # Spot runs: the VM's own account reports to Batch and pulls the image
+    for role in ("roles/batch.agentReporter", "roles/artifactregistry.reader"):
+        _run_gcloud(
+            [
+                "projects",
+                "add-iam-policy-binding",
+                project,
+                f"--member=serviceAccount:{sa_email}",
+                f"--role={role}",
+                "--condition=None",
+            ]
+        )
 
     target_policy_path = policy_path or (Path.home() / ".config" / "dop" / "policy.yaml")
     if not target_policy_path.is_file():

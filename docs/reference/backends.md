@@ -1,6 +1,6 @@
 # Backends
 
-`dop-burst` ships three backend distributions under `packages/`, each implementing `BurstBackend` and passing `BACKEND_CONTRACT_CHECKS`.
+`dop-burst` ships three backend distributions under `packages/`, whose backends each implementing `BurstBackend` and passing `BACKEND_CONTRACT_CHECKS`.
 
 ## Google Cloud Run Jobs (`gcp`, `dop-burst-gcp`)
 
@@ -12,6 +12,16 @@ A task that asks for more than 8 vCPUs fails before anything is uploaded.
 - **Image sync (`--sync-image`):** builds and pushes `europe-west3-docker.pkg.dev/<project>/<repo>/runner:<tag>` via `gcloud builds submit`, accepting `--dockerfile <path>` for project-specific runtimes such as Node and Playwright.
 - **Base-tree caching:** uploads `cache/trees/<repo_id>/<base_sha>.tar.gz` once per commit and sends only the small `overlay.tar.gz` and `job.json` on subsequent runs.
 - **Pricing:** bills conservatively at gross list rates (`$0.000024/vCPU-s` + `$0.0000025/GiB-s`, container time from start to completion, 60-second minimum per task) without subtracting Google Cloud's monthly Always-Free tier so the cost brake never underestimates spend.
+
+## Spot VMs on Cloud Batch (`gcp-spot`, `dop-burst-gcp`)
+
+`gcp-spot` runs each task as a Cloud Batch job on a Spot VM of its own, with the runner image, bucket and service account of `gcp`, up to 60 vCPUs.
+A VM takes longer to start than a Cloud Run Job (boot and image pull).
+
+- **Options:** `machine_type` (default `c3d-highcpu-<cpus>`), `preempt_retries` (default `1`), `usd_per_vcpu_second` (default `0.0000075`) and `usd_per_gib_second` (default `0.000001`), besides `project`, `region`, `bucket`, `repo`, `image_tag` and `prepare_cmd`.
+- **Preemption:** a preempted task is started again `preempt_retries` times; when the last attempt is preempted too, the run exits `78` with the reason, never with the command's exit code.
+- **Pricing:** the run duration plus 90 seconds of boot, 60 seconds at least, for every task's VM.
+- **Permissions:** the project needs the Batch and Compute APIs; the runner account needs `roles/batch.agentReporter`, `roles/artifactregistry.reader` and `roles/logging.logWriter` (`--setup` grants them).
 
 ## RWX Cloud (`rwx`, `dop-burst-rwx`)
 

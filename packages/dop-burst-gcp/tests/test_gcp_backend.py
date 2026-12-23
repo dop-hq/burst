@@ -14,9 +14,11 @@ import pytest
 from dop_burst.bundle import create_workspace_bundle
 from dop_burst.plugin import BurstJobRequest, TaskSpec
 from dop_burst_gcp.backend import GcpBurstBackend
+from dop_burst_gcp.batch import execution_from_job
 from dop_burst_gcp.cloud_run import CloudRunClient
 from dop_burst_gcp.image import _copy_image_includes
 from dop_burst_gcp.pricing import cost_for
+from dop_burst_gcp.spot import GcpSpotBurstBackend
 
 
 class FakeGcs:
@@ -338,3 +340,59 @@ def test_cloud_run_raises_when_401_persists(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(RuntimeError, match="failed \\(401\\)"):
         client.get_execution("projects/p/locations/r/jobs/j/executions/exec-1")
     assert tokens.invalidated == 1
+
+
+class FakeBatch:
+    def __init__(self) -> None:
+        self.jobs: list[dict[str, Any]] = []
+        self.execution: dict[str, Any] = {}
+
+    def create_job(self, **kwargs: Any) -> tuple[str, str]:
+        self.jobs.append(kwargs)
+        return f"projects/p/locations/r/jobs/{kwargs['job_id']}", "https://console"
+
+    def get_execution(self, name: str) -> dict[str, Any]:
+        return self.execution
+
+    def cancel_execution(self, name: str) -> dict[str, Any]:
+        return {}
+
+
+def test_spot_runs_sixteen_cpus_on_a_spot_vm_and_reports_preemption(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    gcs = FakeGcs()
+    batch = FakeBatch()
+    backend = GcpSpotBurstBackend(gcs=gcs, batch=batch)  # type: ignore[arg-type]
+    cfg = {"project": "p", "bucket": "b"}
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="20261223-r1",
+            title="t",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(cmd=["pytest"], cpus=16, memory_gib=28)],
+            target_config=cfg,
+        )
+    )
+    job = batch.jobs[0]["job"]
+    policy = job["allocationPolicy"]["instances"][0]["policy"]
+    assert policy == {"machineType": "c3d-highcpu-16", "provisioningModel": "SPOT"}
+    assert job["taskGroups"][0]["taskSpec"]["computeResource"]["cpuMilli"] == 16000
+
+    gcs.upload_bytes("b", "runs/20261223-r1/artifacts/result-run.json", b'{"exit_code": 1}')
+    batch.execution = {"completionTime": "x", "billedSeconds": 100.0, "failureReason": "preempted"}
+    poll = backend.poll(handle, {}, cfg)
+    assert poll.failed_infrastructure
+    assert poll.infra_error == "preempted"
+    assert poll.tasks["run"].exit_code is None
+
+
+def test_a_batch_job_counts_as_preempted_only_when_the_last_exit_is_the_preemption() -> None:
+    def job(*codes: int) -> dict[str, Any]:
+        events = [{"description": f"Task failed with exit code {code}."} for code in codes]
+        return {"status": {"state": "FAILED", "runDuration": "12.5s", "statusEvents": events}}
+
+    assert execution_from_job(job(50001))["failureReason"]
+    assert "failureReason" not in execution_from_job(job(50001, 1))
+    assert execution_from_job(job(1))["billedSeconds"] == 12.5
+    assert "completionTime" not in execution_from_job({"status": {"state": "RUNNING"}})

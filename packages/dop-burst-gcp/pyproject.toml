@@ -13,6 +13,7 @@ dependencies = ["dop-burst>=0.1,<0.2"]
 
 [project.entry-points."dop.burst.backends"]
 gcp = "dop_burst_gcp.backend:GcpBurstBackend"
+gcp-spot = "dop_burst_gcp.spot:GcpSpotBurstBackend"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dop_burst_gcp"]
