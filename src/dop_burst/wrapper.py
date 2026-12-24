@@ -462,14 +462,18 @@ def unpack_workspace(
             shutil.rmtree(target, ignore_errors=True)
     if overlay_archive and overlay_archive.is_file():
         safe_extract(overlay_archive, work_dir)
-    subprocess.run(["git", "init", "-q"], cwd=str(work_dir), check=True)
-    subprocess.run(["git", "add", "-A"], cwd=str(work_dir), check=True)
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q"], cwd=str(work_dir), env=git_env, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(work_dir), env=git_env, check=True)
     subprocess.run(
         ["git", "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ".rwx"],
         cwd=str(work_dir),
+        env=git_env,
         check=False,
     )
-    actual = subprocess.check_output(["git", "write-tree"], cwd=str(work_dir), text=True).strip()
+    actual = subprocess.check_output(
+        ["git", "write-tree"], cwd=str(work_dir), env=git_env, text=True
+    ).strip()
     (artifacts_dir / "tree.txt").write_text(f"{actual}\\n", encoding="utf-8")
     if expected_tree and actual != expected_tree:
         raise RuntimeError(f"tree mismatch: expected {expected_tree}, got {actual}")
@@ -487,6 +491,7 @@ def unpack_workspace(
             "--allow-empty",
         ],
         cwd=str(work_dir),
+        env=git_env,
         check=True,
     )
     return actual

@@ -31,7 +31,7 @@ The real repository index and working tree remain completely untouched.
 
 - `base.tar.gz` holds `git archive HEAD` and is cached remotely by `(repo_id, base_sha)` so repeated runs on the same commit upload only the delta.
 - `overlay.tar.gz` and `deleted_paths` carry every tracked edit, untracked file, deletion, symlink, and executable permission bit between `base_sha` and `expected_tree`.
-- On the runner, `unpack_and_verify_bundle` extracts `base.tar.gz`, applies deletions and `overlay.tar.gz`, runs `git init` and `git write-tree` (excluding `.rwx`), writes `tree.txt`, and rejects any mismatch with `78`.
+- On the runner, `unpack_and_verify_bundle` extracts `base.tar.gz`, applies deletions and `overlay.tar.gz`, strips `GIT_*` from the environment, runs `git init` and `git write-tree` (excluding `.rwx`), writes `tree.txt`, and rejects any mismatch with `78`.
 - Core reads the `tree.txt` of every task again after the run: a mismatch exits `78`, and so does a missing or empty `tree.txt`, whatever the command reported.
 - A `--definition` run builds its own workspace and carries no tree check.
 

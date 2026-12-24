@@ -31,9 +31,12 @@ def _git(
     args: list[str],
     *,
     env: dict[str, str] | None = None,
+    clean_git_env: bool = False,
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
-    merged_env = os.environ.copy()
+    merged_env = {
+        k: v for k, v in os.environ.items() if not (clean_git_env and k.startswith("GIT_"))
+    }
     if env:
         merged_env.update(env)
     proc = subprocess.run(
@@ -283,14 +286,15 @@ def unpack_and_verify_bundle(
     if overlay_archive is not None and overlay_archive.is_file():
         _safe_extract_tar(overlay_archive, dest_dir)
 
-    _git(dest_dir, ["init", "-q"])
-    _git(dest_dir, ["add", "-A"])
+    _git(dest_dir, ["init", "-q"], clean_git_env=True)
+    _git(dest_dir, ["add", "-A"], clean_git_env=True)
     _git(
         dest_dir,
         ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", RUNNER_HIDDEN_DIR],
+        clean_git_env=True,
         check=False,
     )
-    actual_tree = _git(dest_dir, ["write-tree"]).stdout.decode("utf-8").strip()
+    actual_tree = _git(dest_dir, ["write-tree"], clean_git_env=True).stdout.decode("utf-8").strip()
     (artifacts_dir / "tree.txt").write_text(f"{actual_tree}\n", encoding="utf-8")
 
     if expected_tree and actual_tree != expected_tree:
@@ -309,5 +313,6 @@ def unpack_and_verify_bundle(
             "dop-burst snapshot",
             "--allow-empty",
         ],
+        clean_git_env=True,
     )
     return actual_tree
