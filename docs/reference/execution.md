@@ -18,7 +18,7 @@ sequenceDiagram
         C->>B: poll(handle, cursor)
         B-->>C: BurstPoll (new log chunks, task status)
     end
-    R-->>B: Write tree.txt, run.json, log.txt & burst: exit=<code>
+    R-->>B: Write tree.txt, run.json, log.txt & burst: exit=<code> run=<run id>
     C->>B: fetch_artifacts(handle, dest_dir)
     C->>C: Verify tree.txt == expected_tree & record cost.jsonl
 ```
@@ -32,6 +32,15 @@ The real repository index and working tree remain completely untouched.
 - `base.tar.gz` holds `git archive HEAD` and is cached remotely by `(repo_id, base_sha)` so repeated runs on the same commit upload only the delta.
 - `overlay.tar.gz` and `deleted_paths` carry every tracked edit, untracked file, deletion, symlink, and executable permission bit between `base_sha` and `expected_tree`.
 - On the runner, `unpack_and_verify_bundle` extracts `base.tar.gz`, applies deletions and `overlay.tar.gz`, runs `git init` and `git write-tree` (excluding `.rwx`), writes `tree.txt`, and rejects any mismatch with `78`.
+- Core reads the `tree.txt` of every task again after the run: a mismatch exits `78`, and so does a missing or empty `tree.txt`, whatever the command reported.
+- A `--definition` run builds its own workspace and carries no tree check.
+
+## Artifacts
+
+Core fetches artifacts into a directory of the run under `~/.cache/dop/burst/logs/<run-id>/artifacts` and takes the verdict from there only.
+With `--artifacts-out <path>` it copies that directory to `<path>` when the run ends.
+The copy replaces `log.txt`, `run.json`, and `tree.txt` of an earlier run, in `<path>` and in its `task-<key>/` folders, and leaves other files alone.
+A remote run writes its live log into the run directory, which `--status` and `--detail` name.
 
 ## Wrapper, process cleanup, and watchdog
 
@@ -40,8 +49,9 @@ Every remote task executes inside the `dop-burst` wrapper (`wrapper.py` or `defi
 - `CI` is unset unless explicitly present in `task.env` so test runners behave identically to local runs.
 - `DOP_BURST_DEDICATED=1` and `DOP_BURST_ARTIFACTS` are exported for the command.
 - `DOP_BURST_MARK` carries a unique per-attempt token inherited by every child process, including detached browser sessions.
-- When the command ends (or hits `timeout_seconds`, exit `124`), the wrapper scans `/proc/[0-9]*/environ` for `DOP_BURST_MARK`, terminates surviving processes (`SIGTERM`, 2-second grace, `SIGKILL`), writes `run.json`, and prints `burst: exit=<code> (body ended, <k> processes left...)`.
-- Locally, `runner.py` starts a 30-second watchdog timer when `burst: exit=<code>` appears in the live log and calls `backend.cancel()` if the remote task stays open past the grace window.
+- When the command ends (or hits `timeout_seconds`, exit `124`), the wrapper scans `/proc/[0-9]*/environ` for `DOP_BURST_MARK`, terminates surviving processes (`SIGTERM`, 2-second grace, `SIGKILL`), writes `run.json`, and prints `burst: exit=<code> run=<run id> (body ended, <k> processes left...)` on a line of its own.
+- Only an exit line that carries the run id of this run counts, so a command that prints another run's log starts no watchdog and sets no verdict.
+- Locally, `runner.py` starts a 30-second watchdog timer when the exit line appears in the live log, or when the backend reports it as `wrapper_exit_code`, and calls `backend.cancel()` if the remote task stays open past the grace window.
 - In a run with several tasks the watchdog waits until every open task has printed its exit line, so a short task never ends a longer one.
 - A run without a verdict (`78`) records which task gave none, and why, as `error`.
 
@@ -56,6 +66,7 @@ Receiving `SIGINT`, `SIGTERM`, or `SIGHUP` invokes `backend.cancel()` immediatel
 Passing `--extra-task key:cpus:cmd` launches additional parallel tasks alongside the primary `run` task.
 Task `0` unpacks artifacts directly into the destination directory; each secondary task unpacks into `task-<key>/` and appends its full `log.txt` behind `── <key> task ──`.
 Multi-task verdicts use `verdict_of`: the first non-zero task exit wins, `0` requires every task's own `run.json` to report `0`, and any missing task verdict exits `78`.
+A `--definition` run has no `run.json`, so each of its tasks takes the verdict from its exit line.
 
 When `DOP_EXEC_META_FILE` is set in the environment, `dop-burst` writes `{"cost_usd", "backend", "target", "run_id", "duration_ms"}` there so `dop flow` can journal remote compute cost alongside LLM session cost.
 
@@ -73,7 +84,7 @@ A nested `dop-burst` call passes its progress on to the run around it.
 
 | Code | Meaning |
 |---|---|
-| `0` | command (and every split task) exited `0` and verified `tree.txt` |
+| `0` | command (and every split task) exited `0` and, without `--definition`, verified `tree.txt` |
 | `<n>` | command exited with non-zero status `<n>` (red test or build failure) |
 | `78` | infrastructure, auth, missing-artifact, or `tree.txt` mismatch error (`REMOTE_FAILED_EXIT`) |
 | `79` | cancelled by operator signal (`SIGINT`, `SIGTERM`, `SIGHUP`) (`CANCELLED_EXIT`) |

@@ -87,7 +87,7 @@ class FakeBurstBackend:
                 infra_error=self.infra_error,
                 cursor=dict(cursor),
             )
-        exit_line = format_exit_line(self.exit_code, []) + "\n"
+        exit_line = format_exit_line(self.exit_code, [], handle.run_id) + "\n"
         full_log = "".join(self.log_lines) + exit_line
         offset = cursor.get("run", 0)
         chunk = full_log[offset:]

@@ -10,8 +10,16 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 - The run history records the source tree, the machine size, the command time on the runner and the last progress report of a remote run.
 
+### Changed
+
+- **Breaking:** the exit line reads `burst: exit=<code> run=<run id> (body ended, …)`, only the line with the run's own id counts, and `parse_exit_line` takes that id as a second argument (`CONTRACT_VERSION = "1.3"`). An adapter's wrapper writes `BurstJobRequest.run_id` into the line. Rebuild `gcp` and `gcp-spot` runner images with `--sync-image`; an older image prints a line that counts for nothing, so its watchdog stays idle.
+- A remote run writes its live log into its run directory and copies the artifacts to `--artifacts-out` when it ends.
+
 ### Fixed
 
+- A remote run without `--definition` whose `tree.txt` is missing or empty exits `78` instead of passing unchecked, and the tree of every task is checked.
+- Files an earlier run left in `--artifacts-out` no longer reach the verdict, and the same call with the same `--artifacts-out` no longer exits `78`.
+- `--definition` with several green tasks exits `0`, the watchdog works for several tasks on RWX, and an exit line split across two polls or printed after output without a final newline is found.
 - A remote run that is cancelled or ends in a tree mismatch is booked in the cost ledger, so it counts against the limits.
 - A progress line of up to 32,000 characters is read, so a run that names several red tests keeps its live entry current. A longer one is dropped and never lands in the log.
 - A task beside another on RWX reports its progress: its `burst: progress=` lines keep their form where the log prefixes lines with the task key. `PROGRESS_PREFIX` is part of `dop_burst.plugin`.

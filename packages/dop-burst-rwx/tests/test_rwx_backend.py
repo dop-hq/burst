@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +24,13 @@ from dop_burst_rwx.sizing import (
     estimate_task_cost_usd,
     fit_rwx_cpus,
 )
+
+
+@pytest.fixture(autouse=True)
+def _outside_a_burst_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The suite may itself run under dop-burst, which makes each run in it a nested one."""
+    monkeypatch.delenv("DOP_BURST_RUN_ID", raising=False)
+    monkeypatch.delenv("DOP_BURST_GROUP", raising=False)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -389,3 +397,69 @@ def test_a_task_beside_another_reports_its_progress_and_the_run_is_named_by_its_
     branch = subprocess.check_output([*git, "branch", "--show-current"], text=True).strip()
     (title,) = [p.read_text(encoding="utf-8") for p in state_dir.glob("*/title.txt")]
     assert title == f"verify · {branch} @ {sha}"
+
+
+_TWO_TASKS = """
+tasks:
+  - key: one
+    run: |
+      printf 'no newline'
+  - key: two
+    run: |
+      echo two-ok
+      HOLD
+"""
+
+
+@pytest.mark.parametrize(
+    "hold", ["true", "env -i sleep 60 &"], ids=["both-end", "one-stays-open"]
+)
+def test_definition_with_two_green_tasks_is_green_and_watched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hold: str,
+) -> None:
+    rwx_bin, state_dir = create_fake_rwx(tmp_path)
+    monkeypatch.setenv("FAKE_RWX_STATE_DIR", str(state_dir))
+    repo = tmp_path / "repo-two"
+    _init_repo(repo)
+    probe = tmp_path / "probe.yml"
+    probe.write_text(_TWO_TASKS.replace("HOLD", hold), encoding="utf-8")
+    errors: list[str] = []
+    started = time.monotonic()
+    code, _ = execute_burst(
+        cmd=["rwx", str(probe)],
+        cwd=repo,
+        policy=_rwx_policy(rwx_bin),
+        custom_definition=probe,
+        poll_interval_seconds=0.1,
+        watchdog_grace_seconds=1.0,
+        cache_dir=tmp_path / "cache",
+        backend_loader=lambda _: RwxBurstBackend(),
+        quiet=True,
+        write_err=errors.append,
+    )
+    assert code == 0, errors
+    assert time.monotonic() - started < 30
+    assert ("watchdog cancelling" in "".join(errors)) is (hold != "true")
+
+
+def test_rwx_without_artifacts_gives_no_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rwx_bin, state_dir = create_fake_rwx(tmp_path)
+    monkeypatch.setenv("FAKE_RWX_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("FAKE_RWX_DROP_ARTIFACTS", "run")
+    repo = tmp_path / "repo-noart"
+    _init_repo(repo)
+    code, _ = execute_burst(
+        cmd=["true"],
+        cwd=repo,
+        policy=_rwx_policy(rwx_bin),
+        poll_interval_seconds=0.1,
+        cache_dir=tmp_path / "cache",
+        backend_loader=lambda _: RwxBurstBackend(),
+        quiet=True,
+    )
+    assert code == REMOTE_FAILED_EXIT

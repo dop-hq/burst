@@ -34,14 +34,14 @@ def extract_body_lines(raw: str) -> list[str]:
     return lines
 
 
-def find_stamped_exit_line(raw: str) -> tuple[int, float | None] | None:
-    """Find the last `burst: exit=<code>` line in an RWX log and its server timestamp (epoch s)."""
+def find_stamped_exit_line(raw: str, run_id: str) -> tuple[int, float | None] | None:
+    """Find the last exit line of `run_id` in an RWX log and its server timestamp (epoch s)."""
     found: tuple[int, float | None] | None = None
     for line in raw.splitlines():
         m = _LOG_LINE_RE.match(line)
         if not m or m.group(2) not in ("stdout", "stderr"):
             continue
-        code = parse_exit_line(m.group(3))
+        code = parse_exit_line(m.group(3), run_id)
         if code is None:
             continue
         ts: float | None = None

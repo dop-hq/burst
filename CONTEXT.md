@@ -51,7 +51,8 @@ The execution shell or Python runner around the command that unsets `CI` (unless
 The unique token exported in `DOP_BURST_MARK` so the wrapper locates and terminates every leftover descendant process via `/proc/<pid>/environ`, even detached sessions such as browser processes.
 
 **Exit line**:
-The deterministic final line written by the wrapper after cleanup: `burst: exit=<code> (body ended, <k> processes left...)`.
+The deterministic final line written by the wrapper after cleanup: `burst: exit=<code> run=<run id> (body ended, <k> processes left...)`.
+Only the exit line that carries the run id of the run counts.
 
 **Watchdog**:
 The client-side 30-second grace timer started when a task's exit line appears in the live log.

@@ -31,6 +31,7 @@ from dop_burst.slots import (
     register_active_run,
 )
 from dop_burst.testing import FakeBurstBackend
+from dop_burst.wrapper import format_exit_line
 
 
 def _init_repo(repo: Path) -> None:
@@ -248,6 +249,11 @@ class _TwoTaskBackend(FakeBurstBackend):
         super().__init__()
         self.run_code = run_code
         self.first_poll = 0.0
+        self.tree = ""
+
+    def start(self, req: BurstJobRequest) -> BurstHandle:
+        self.tree = req.bundle.expected_tree
+        return super().start(req)
 
     def poll(
         self,
@@ -262,7 +268,7 @@ class _TwoTaskBackend(FakeBurstBackend):
         return BurstPoll(
             done=done,
             tasks={k: TaskOutcome(key=k, done=done) for k in ("run", "e2e")},
-            log_chunks={"e2e": "burst: exit=0 (body ended, 0 processes left)\n"} if first else {},
+            log_chunks={"e2e": format_exit_line(0, [], handle.run_id) + "\n"} if first else {},
             cursor={"e2e": 1},
         )
 
@@ -271,6 +277,7 @@ class _TwoTaskBackend(FakeBurstBackend):
     ) -> None:
         for folder, code in ((dest_dir, self.run_code), (dest_dir / "task-e2e", 0)):
             folder.mkdir(parents=True, exist_ok=True)
+            (folder / "tree.txt").write_text(self.tree, encoding="utf-8")
             if code is not None:
                 (folder / "run.json").write_text(json.dumps({"exit_code": code}))
 

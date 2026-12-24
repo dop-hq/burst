@@ -186,6 +186,7 @@ def main() -> int:
             timeout_seconds=int(task.get("timeout_seconds", 1800)),
             extra_env=dict(task.get("env", {})),
             tree_hash=actual_tree,
+            run_id=run_id,
             on_flush=flush_log,
         )
         exit_code = int(meta["exit_code"])

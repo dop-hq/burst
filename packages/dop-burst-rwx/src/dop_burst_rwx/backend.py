@@ -132,6 +132,7 @@ class RwxBurstBackend:
                 wrapped_text, task_keys = wrap_custom_definition(
                     src_path.read_text(encoding="utf-8"),
                     timeout_min,
+                    req.run_id,
                 )
                 rwx_dir.mkdir(parents=True, exist_ok=True)
                 temp_def_path = rwx_dir / (
@@ -181,7 +182,7 @@ class RwxBurstBackend:
                     init_args.extend(
                         [
                             "--init",
-                            f"{cmd_key}={build_rwx_remote_line(task)}",
+                            f"{cmd_key}={build_rwx_remote_line(task, req.run_id)}",
                             "--init",
                             f"{cpu_key}={fitted}",
                             "--init",
@@ -301,7 +302,7 @@ class RwxBurstBackend:
                             ]
                         log_chunks[tkey] = "\n".join(fresh) + "\n"
                         new_cursor[tkey] = len(body)
-                    stamped = find_stamped_exit_line(raw)
+                    stamped = find_stamped_exit_line(raw, handle.run_id)
                     if stamped is not None:
                         wrapper_exit_code, wrapper_exit_at = stamped
 

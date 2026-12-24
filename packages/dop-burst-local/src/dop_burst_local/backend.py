@@ -68,6 +68,7 @@ class IsolatedDirBackend:
             "cmd": task.cmd,
             "timeout_seconds": task.timeout_seconds,
             "extra_env": task.env,
+            "run_id": req.run_id,
         }
         spec_path = exec_dir / "spec.json"
         spec_path.write_text(json.dumps(spec), encoding="utf-8")
@@ -106,6 +107,7 @@ class IsolatedDirBackend:
             "    timeout_seconds=int(spec['timeout_seconds']),\n"
             "    extra_env=dict(spec['extra_env']),\n"
             "    tree_hash=tree,\n"
+            "    run_id=spec['run_id'],\n"
             ")\n"
             "sys.exit(int(meta['exit_code']))\n",
             encoding="utf-8",

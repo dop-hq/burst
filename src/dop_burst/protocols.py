@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-CONTRACT_VERSION = "1.2"
+CONTRACT_VERSION = "1.3"
 
 SLOT_WAIT_EXIT = 76
 REMOTE_FAILED_EXIT = 78
@@ -44,7 +44,10 @@ class WorkspaceBundle(BaseModel):
 
 
 class BurstJobRequest(BaseModel):
-    """Request handed to a BurstBackend to start one remote execution."""
+    """Request handed to a BurstBackend to start one remote execution.
+
+    The wrapper of every task writes `run_id` into its exit line, and only such a line counts.
+    """
 
     model_config = ConfigDict(extra="forbid")
 

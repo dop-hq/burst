@@ -22,7 +22,7 @@ ARTIFACTS_ENV = "DOP_BURST_ARTIFACTS"
 DEDICATED_ENV = "DOP_BURST_DEDICATED"
 EXIT_LINE_PREFIX = "burst: exit="
 
-_EXIT_LINE_RE = re.compile(r"^burst: exit=(-?\d+) \(body ended, (\d+) processes left")
+_EXIT_LINE_RE = re.compile(r"^burst: exit=(-?\d+) run=(\S+) \(body ended, \d+ processes left")
 
 
 @dataclass(frozen=True)
@@ -35,18 +35,26 @@ class WrappedTaskResult:
     exit_line: str
 
 
-def format_exit_line(code: int, leftover_names: list[str]) -> str:
-    """Format the deterministic last line every wrapped task prints."""
+def format_exit_line(code: int, leftover_names: list[str], run_id: str) -> str:
+    """Format the deterministic last line every wrapped task prints, marked with its run."""
     unique = list(dict.fromkeys(leftover_names))
     count = f"{len(leftover_names)} processes left"
     suffix = f" and ended: {', '.join(unique)}" if unique else ""
-    return f"{EXIT_LINE_PREFIX}{code} (body ended, {count}{suffix})"
+    return f"{EXIT_LINE_PREFIX}{code} run={run_id} (body ended, {count}{suffix})"
 
 
-def parse_exit_line(line: str) -> int | None:
-    """Extract the exit code from a wrapper exit line, or None for any other line."""
+def parse_exit_line(line: str, run_id: str) -> int | None:
+    """Extract the exit code from the exit line of one run.
+
+    Args:
+        line: One line of task output, without a log prefix.
+        run_id: `BurstJobRequest.run_id`, which the wrapper of that run writes into its exit line.
+
+    Returns:
+        The exit code, or None for any other line, including the exit line of another run.
+    """
     m = _EXIT_LINE_RE.match(line.strip())
-    return int(m.group(1)) if m else None
+    return int(m.group(1)) if m and m.group(2) == run_id else None
 
 
 def _find_marked_pids(mark: str) -> list[tuple[int, str]]:
@@ -112,6 +120,7 @@ def run_wrapped_task(
     echo_stdout: bool = True,
     on_log_flush: Callable[[Path], None] | None = None,
     flush_interval_seconds: float = 3.0,
+    run_id: str = "",
 ) -> WrappedTaskResult:
     """Execute `cmd` in `cwd`, stream logs, clean up orphan processes, and write `run.json`."""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -156,10 +165,14 @@ def run_wrapped_task(
                 start_new_session=True,
             )
 
+            open_line = False
+
             def _pump() -> None:
+                nonlocal open_line
                 assert proc.stdout is not None
                 for raw_line in iter(proc.stdout.readline, b""):
                     text = raw_line.decode("utf-8", errors="replace")
+                    open_line = not text.endswith("\n")
                     log_fh.write(text)
                     log_fh.flush()
                     if echo_stdout:
@@ -196,11 +209,13 @@ def run_wrapped_task(
                 except OSError:
                     pass
 
-            line = format_exit_line(exit_code, leftovers)
-            log_fh.write(f"{line}\n")
+            line = format_exit_line(exit_code, leftovers, run_id)
+            # The exit line starts on a line of its own, whatever the command printed last.
+            start = "\n" if open_line else ""
+            log_fh.write(f"{start}{line}\n")
             log_fh.flush()
             if echo_stdout:
-                sys.stdout.write(f"{line}\n")
+                sys.stdout.write(f"{start}{line}\n")
                 sys.stdout.flush()
     finally:
         stop_flush.set()
@@ -236,7 +251,7 @@ def run_wrapped_task(
         exit_code=exit_code,
         duration_seconds=duration,
         leftover_processes=leftovers,
-        exit_line=format_exit_line(exit_code, leftovers),
+        exit_line=format_exit_line(exit_code, leftovers, run_id),
     )
 
 
@@ -265,11 +280,11 @@ EXIT_LINE_PREFIX = "burst: exit="
 TIMEOUT_EXIT = 124
 
 
-def format_exit_line(code: int, names: list[str]) -> str:
+def format_exit_line(code: int, names: list[str], run_id: str) -> str:
     unique = list(dict.fromkeys(names))
     count = f"{len(names)} processes left"
     suffix = f" and ended: {', '.join(unique)}" if unique else ""
-    return f"{EXIT_LINE_PREFIX}{code} (body ended, {count}{suffix})"
+    return f"{EXIT_LINE_PREFIX}{code} run={run_id} (body ended, {count}{suffix})"
 
 
 def find_marked_pids(mark: str) -> list[tuple[int, str]]:
@@ -410,6 +425,7 @@ def run_task(
     timeout_seconds: int,
     extra_env: dict[str, str],
     tree_hash: str,
+    run_id: str,
     on_flush=None,
 ) -> dict[str, object]:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -452,10 +468,14 @@ def run_task(
                 start_new_session=True,
             )
 
+            open_line = False
+
             def _pump() -> None:
+                nonlocal open_line
                 assert proc.stdout is not None
                 for raw in iter(proc.stdout.readline, b""):
                     text = raw.decode("utf-8", errors="replace")
+                    open_line = not text.endswith("\\n")
                     lf.write(text)
                     lf.flush()
                     sys.stdout.write(text)
@@ -486,10 +506,11 @@ def run_task(
                     proc.stdout.close()
                 except OSError:
                     pass
-            line = format_exit_line(exit_code, leftovers)
-            lf.write(f"{line}\\n")
+            line = format_exit_line(exit_code, leftovers, run_id)
+            start = "\\n" if open_line else ""
+            lf.write(f"{start}{line}\\n")
             lf.flush()
-            sys.stdout.write(f"{line}\\n")
+            sys.stdout.write(f"{start}{line}\\n")
             sys.stdout.flush()
     finally:
         stop_flush.set()

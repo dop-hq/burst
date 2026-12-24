@@ -17,7 +17,9 @@ def shell_quote(word: str) -> str:
     return "'" + word.replace("'", "'\\''") + "'"
 
 
-def _end_body_statements(log_word: str | None, *, write_run_json: bool) -> list[str]:
+def _end_body_statements(
+    run_id: str, log_word: str | None, *, write_run_json: bool
+) -> list[str]:
     """Cleanup marked leftover processes, drain/kill tee `$T`, and emit `burst: exit=<code>`."""
     lines = [
         (
@@ -63,18 +65,20 @@ def _end_body_statements(log_word: str | None, *, write_run_json: bool) -> list[
         )
     lines.extend(
         [
-            f'X="{EXIT_LINE_PREFIX}$s (body ended, $k processes left"',
+            f"R={shell_quote(run_id)}",
+            f'X="{EXIT_LINE_PREFIX}$s run=$R (body ended, $k processes left"',
             'if [ -n "$names" ]; then X="$X and ended: $names"; fi',
             'X="$X)"',
-            'echo "$X"',
+            # A leading newline keeps the line whole when the body's output did not end one.
+            "printf '\\n%s\\n' \"$X\"",
         ]
     )
     if log_word is not None:
-        lines.append(f'echo "$X" >> {log_word}')
+        lines.append(f"printf '\\n%s\\n' \"$X\" >> {log_word}")
     return lines
 
 
-def build_rwx_remote_line(task: TaskSpec) -> str:
+def build_rwx_remote_line(task: TaskSpec, run_id: str) -> str:
     """Build the shell payload passed to RWX `--init cmd=...` / `e2e-cmd=...`.
 
     Covers known RWX runtime traps:
@@ -115,7 +119,7 @@ def build_rwx_remote_line(task: TaskSpec) -> str:
                 f"> >(tee -a {log_file}) 2>&1 || s=$?"
             ),
             "T=$!",
-            *_end_body_statements(log_file, write_run_json=True),
+            *_end_body_statements(run_id, log_file, write_run_json=True),
             'exit "$s"',
         ]
     )
@@ -169,7 +173,7 @@ def generate_default_ci_yml(repo_https_url: str, *, base_image: str = "ubuntu:24
     )
 
 
-def wrap_custom_script(script: str) -> str:
+def wrap_custom_script(script: str, run_id: str) -> str:
     """Wrap a custom task `run:` script in a single-quoted heredoc + cleanup + exit line."""
     body = script.rstrip("\n")
     lines = [
@@ -182,14 +186,16 @@ def wrap_custom_script(script: str) -> str:
         "s=0",
         f'{MARK_ENV}="$M" bash -e -o pipefail "$F" || s=$?',
         'rm -f "$F"',
-        *_end_body_statements(None, write_run_json=False),
+        *_end_body_statements(run_id, None, write_run_json=False),
         'exit "$s"',
         "",
     ]
     return "\n".join(lines)
 
 
-def wrap_custom_definition(yaml_text: str, timeout_minutes: int) -> tuple[str, list[str]]:
+def wrap_custom_definition(
+    yaml_text: str, timeout_minutes: int, run_id: str
+) -> tuple[str, list[str]]:
     """Wrap every task with a `run:` field in an arbitrary RWX YAML definition."""
     doc: Any = yaml.safe_load(yaml_text)
     if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
@@ -198,7 +204,7 @@ def wrap_custom_definition(yaml_text: str, timeout_minutes: int) -> tuple[str, l
     for task in doc["tasks"]:
         if not isinstance(task, dict) or "run" not in task:
             continue
-        task["run"] = wrap_custom_script(str(task["run"]))
+        task["run"] = wrap_custom_script(str(task["run"]), run_id)
         task["timeout"] = f"{timeout_minutes}m"
         keys.append(str(task.get("key", f"task-{len(keys)}")))
     if not keys:

@@ -14,6 +14,7 @@ from typing import Any
 from dop_burst.bundle import create_workspace_bundle
 from dop_burst.plugins import check_contract
 from dop_burst.protocols import BurstBackend, BurstJobRequest, TaskSpec
+from dop_burst.wrapper import parse_exit_line
 
 
 def _init_sample_repo(repo_dir: Path) -> None:
@@ -84,6 +85,8 @@ def check_green_and_red_exit_codes(
     code0, log0, _ = _run_to_completion(backend, req0, target_config)
     assert code0 == 0
     assert "hello-green" in log0
+    exit_lines = [parse_exit_line(line, req0.run_id) for line in log0.splitlines()]
+    assert 0 in exit_lines, "no exit line marked with the run id"
 
     b1 = create_workspace_bundle(repo, tmp_path / "b1")
     req1 = BurstJobRequest(

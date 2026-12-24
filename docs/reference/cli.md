@@ -34,7 +34,7 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--extra-task <key:cpus:cmd>`: run an additional parallel task alongside `run` (repeatable, for example `--extra-task "e2e:8:pnpm e2e"`).
 - `--definition <path>`: wrap and run an arbitrary `.rwx` YAML definition with timeout, cleanup, watchdog, and cost brake.
 - `--init <k=v>`: pass an `--init` parameter to `--definition` (repeatable).
-- `--artifacts-out <path>`: preserve downloaded artifacts (`log.txt`, `run.json`, `tree.txt`, and custom files) in `<path>`.
+- `--artifacts-out <path>`: copy the downloaded artifacts (`log.txt`, `run.json`, `tree.txt`, and custom files) to `<path>` when the run ends, replacing those three files of an earlier run.
 - `--dry-run`: print the route decision and cost estimate without starting the command.
 - `--policy <path>`: override the `policy.yaml` path.
 - `--quiet` / `-q`: suppress live remote stdout echo while still writing `log.txt`.

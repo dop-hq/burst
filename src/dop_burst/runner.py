@@ -240,6 +240,26 @@ def _save_remote_record(
     return path
 
 
+# Files a run writes into its artifacts directory, at the root and per further task
+_RUN_FILES = ("log.txt", "run.json", "tree.txt")
+
+
+def _publish_artifacts(art_dir: Path, out_dir: Path) -> None:
+    """Copy a run's artifacts to `out_dir`, replacing what an earlier run left there."""
+    for folder in (out_dir, *out_dir.glob("task-*")):
+        for name in _RUN_FILES:
+            (folder / name).unlink(missing_ok=True)
+    shutil.copytree(art_dir, out_dir, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+
+
+def _tested_tree(task_dir: Path) -> str:
+    """The tree a task's runner reports it tested, empty without a report."""
+    try:
+        return (task_dir / "tree.txt").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+
+
 def verdict_of(codes: list[int | None]) -> int:
     """Overall verdict across tasks: first non-zero wins, 0 only if every task is 0, else 78."""
     for code in codes:
@@ -999,8 +1019,11 @@ def execute_burst(
 
     tmp_run_dir = Path(tempfile.mkdtemp(prefix=f"dop-burst-{run_id}-"))
     bundle_dir = tmp_run_dir / "bundle"
-    art_dir = artifacts_out if artifacts_out is not None else (persistent_run_dir / "artifacts")
+    # Verdict files are read from here only, so nothing an earlier run left can reach them.
+    art_dir = persistent_run_dir / "artifacts"
     art_dir.mkdir(parents=True, exist_ok=True)
+    if artifacts_out is not None:
+        artifacts_out.mkdir(parents=True, exist_ok=True)
     local_log = art_dir / "log.txt"
     persistent_log = local_log
 
@@ -1160,6 +1183,7 @@ def execute_burst(
         cursor: dict[str, int] = {}
         exit_seen_at: dict[str, float] = {}
         exit_codes_from_log: dict[str, int] = {}
+        open_lines: dict[str, str] = {}
         last_poll = None
         started_wall = time.monotonic()
 
@@ -1235,11 +1259,19 @@ def execute_burst(
                     update_active_run(remote_note_path, remote_note)
                 if not quiet:
                     out(shown)
-                for line in chunk.splitlines():
-                    parsed_code = parse_exit_line(line)
+                # A chunk may end inside a line; its start waits for the next one.
+                *lines, open_lines[tkey] = (open_lines.get(tkey, "") + chunk).split("\n")
+                for line in lines:
+                    parsed_code = parse_exit_line(line, handle.run_id)
                     if parsed_code is not None:
                         exit_codes_from_log[tkey] = parsed_code
                         exit_seen_at.setdefault(tkey, time.monotonic())
+
+            # A backend that rewrites log lines reports the exit line it found itself.
+            for tkey, polled in poll.tasks.items():
+                if polled.wrapper_exit_code is not None:
+                    exit_codes_from_log[tkey] = polled.wrapper_exit_code
+                    exit_seen_at.setdefault(tkey, time.monotonic())
 
             if poll.done:
                 break
@@ -1279,36 +1311,38 @@ def execute_burst(
         for fetched_log in (art_dir / "log.txt", *art_dir.glob("task-*/log.txt")):
             strip_progress_lines(fetched_log)
 
-        if custom_definition is None:
-            tree_file = art_dir / "tree.txt"
-            if tree_file.is_file():
-                remote_tree = tree_file.read_text(encoding="utf-8").strip()
-                if remote_tree and remote_tree != bundle.expected_tree:
-                    err(
-                        f"burst: tree mismatch! expected {bundle.expected_tree}, "
-                        f"runner tested {remote_tree}\n"
-                    )
-                    _record_done(
-                        mode="remote",
-                        exit_code=REMOTE_FAILED_EXIT,
-                        run_started_at=handle.started_at,
-                        workers=0,
-                        cost_usd=_charge(
-                            wall_seconds,
-                            REMOTE_FAILED_EXIT,
-                            last_poll.measured_cost_usd if last_poll is not None else None,
-                        ),
-                        url=handle.url,
-                        error=f"tree mismatch: runner tested {remote_tree}",
-                    )
-                    return REMOTE_FAILED_EXIT, decision
+        task_keys = [str(k) for k in handle.meta.get("task_keys", [t.key for t in all_tasks])]
+        task_dirs = [
+            art_dir if idx == 0 else (art_dir / f"task-{tkey}")
+            for idx, tkey in enumerate(task_keys)
+        ]
+        # A custom definition builds its own workspace, so there is no tree to compare.
+        trees = [] if custom_definition is not None else [_tested_tree(d) for d in task_dirs]
+        for remote_tree in trees:
+            if remote_tree and remote_tree != bundle.expected_tree:
+                err(
+                    f"burst: tree mismatch! expected {bundle.expected_tree}, "
+                    f"runner tested {remote_tree}\n"
+                )
+                _record_done(
+                    mode="remote",
+                    exit_code=REMOTE_FAILED_EXIT,
+                    run_started_at=handle.started_at,
+                    workers=0,
+                    cost_usd=_charge(
+                        wall_seconds,
+                        REMOTE_FAILED_EXIT,
+                        last_poll.measured_cost_usd if last_poll is not None else None,
+                    ),
+                    url=handle.url,
+                    error=f"tree mismatch: runner tested {remote_tree}",
+                )
+                return REMOTE_FAILED_EXIT, decision
 
         # Append secondary task logs behind `── <key> task ──` and collect per-task verdicts
-        task_keys = [str(k) for k in handle.meta.get("task_keys", [t.key for t in all_tasks])]
         per_task_codes: list[int | None] = []
         command_seconds: list[float] = []
-        for idx, tkey in enumerate(task_keys):
-            t_dir = art_dir if idx == 0 else (art_dir / f"task-{tkey}")
+        for idx, (tkey, t_dir) in enumerate(zip(task_keys, task_dirs, strict=True)):
             if idx > 0 and (t_dir / "log.txt").is_file():
                 sec_log = (t_dir / "log.txt").read_text(encoding="utf-8", errors="replace")
                 with local_log.open("a", encoding="utf-8") as lf:
@@ -1357,6 +1391,12 @@ def execute_burst(
                         reasons.append(f"task {k}: {told or 'ended without an exit code'}")
                 infra_error = "; ".join(reasons)
                 err(f"burst: no verdict: {infra_error}\n")
+
+        unproven = [k for k, tree in zip(task_keys, trees, strict=False) if not tree]
+        if unproven and final_code != REMOTE_FAILED_EXIT:
+            final_code = REMOTE_FAILED_EXIT
+            infra_error = "; ".join(f"task {k}: no tree.txt from the runner" for k in unproven)
+            err(f"burst: no verdict: {infra_error}\n")
 
         measured = last_poll.measured_cost_usd if last_poll is not None else None
         cost_usd = _charge(wall_seconds, final_code, measured)
@@ -1413,3 +1453,8 @@ def execute_burst(
             unregister_active_run(remote_note_path)
         shutil.rmtree(bundle_dir, ignore_errors=True)
         shutil.rmtree(tmp_run_dir, ignore_errors=True)
+        if artifacts_out is not None:
+            try:
+                _publish_artifacts(art_dir, artifacts_out)
+            except OSError as exc:
+                err(f"burst: warning: failed to copy artifacts to {artifacts_out}: {exc}\n")
