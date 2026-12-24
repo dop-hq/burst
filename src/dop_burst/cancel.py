@@ -28,32 +28,38 @@ class Cancelled(BaseException):
     """
 
 
+@contextmanager
+def restored_signal_handlers() -> Iterator[None]:
+    """Put the handlers of `CANCEL_SIGNALS` back when the block ends, however it ends."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {signum: signal.getsignal(signum) for signum in CANCEL_SIGNALS}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
 class CancelSignals:
     """Keeps `SIGINT`, `SIGTERM` and `SIGHUP` from killing a run, and remembers them.
 
     A signal the process was started to ignore (as under `nohup`) stays ignored.
     Handlers exist on the main thread only; elsewhere `received` stays `False`.
+    `restored_signal_handlers()` around the run takes them away again.
     """
 
     def __init__(self) -> None:
         self.received = False
         self._armed = False
-        self._previous: dict[int, Any] = {}
 
     def install(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             return
         for signum in CANCEL_SIGNALS:
-            previous = signal.getsignal(signum)
-            if previous == signal.SIG_IGN or signum in self._previous:
-                continue
-            signal.signal(signum, self._on_signal)
-            self._previous[signum] = signal.SIG_DFL if previous is None else previous
-
-    def restore(self) -> None:
-        for signum, handler in self._previous.items():
-            signal.signal(signum, handler)
-        self._previous.clear()
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                signal.signal(signum, self._on_signal)
 
     def _on_signal(self, _signum: int, _frame: FrameType | None) -> None:
         self.received = True

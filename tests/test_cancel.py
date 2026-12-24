@@ -503,6 +503,43 @@ def test_a_slow_cancel_delays_neither_the_booking_nor_the_exit(
     assert booked_when_sent == [True]
 
 
+@pytest.mark.parametrize("fails_at", ["loading the backend", "making the run directory"])
+def test_an_error_before_the_remote_start_leaves_no_signal_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_at: str
+) -> None:
+    before = [signal.getsignal(signum) for signum in _CANCEL_SIGNALS]
+    installed: list[bool] = []
+    policy = BurstPolicy(
+        targets={"box": TargetPolicy(backend="fake")},
+        routes={"default": BurstRoute(mode="always", prefer=["box"])},
+    )
+
+    def _fail(*_args: object, **_kwargs: object) -> Any:
+        installed.append(signal.getsignal(signal.SIGTERM) != before[1])
+        raise RuntimeError("no")
+
+    def _load(_name: str) -> FakeBurstBackend:
+        # the route decision loads the backend once, before the run is registered
+        if fails_at == "loading the backend" and list_active_runs(tmp_path / "cache"):
+            _fail()
+        return FakeBurstBackend()
+
+    if fails_at == "making the run directory":
+        monkeypatch.setattr("dop_burst.runner.tempfile.mkdtemp", _fail)
+    with pytest.raises(RuntimeError, match="no"):
+        execute_burst(
+            cmd=["true"],
+            cwd=_repo(tmp_path),
+            policy=policy,
+            cache_dir=tmp_path / "cache",
+            backend_loader=_load,
+            write_err=lambda _: None,
+            write_out=lambda _: None,
+        )
+    assert installed == [True]
+    assert [signal.getsignal(signum) for signum in _CANCEL_SIGNALS] == before
+
+
 def test_the_watchdog_verdict_stands(tmp_path: Path) -> None:
     class _Hung(FakeBurstBackend):
         def poll(

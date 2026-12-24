@@ -34,6 +34,7 @@ from dop_burst.cancel import (
     CancelSignals,
     command_mark,
     end_command,
+    restored_signal_handlers,
     send_cancel,
     wait_for_cancel,
 )
@@ -897,6 +898,7 @@ def _run_local_tasks(
     return verdict_of(codes)
 
 
+@restored_signal_handlers()
 def execute_burst(
     *,
     cmd: list[str],
@@ -1301,7 +1303,6 @@ def execute_burst(
             if decision.place == "local":
                 clear_cancel_mark(cache, run_id)
                 unregister_active_run(local_note_path)
-                signals.restore()
 
     assert decision.target_name is not None
     target_name = decision.target_name
@@ -1806,4 +1807,3 @@ def execute_burst(
                 _publish_artifacts(art_dir, artifacts_out)
             except OSError as exc:
                 err(f"burst: warning: failed to copy artifacts to {artifacts_out}: {exc}\n")
-        signals.restore()

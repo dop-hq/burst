@@ -39,6 +39,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - **Breaking:** RWX without a definition file exits `78` when neither `options.repository` nor `origin` names a network remote, instead of cloning a placeholder repository.
 - `--setup` writes no policy file, so it cannot hide the one in force; it prints the snippet to merge. `--setup` and `--sync-image` without a target say what is missing.
 - A waiting large run no longer loses its slot reservation when another run reads its wait note while it is rewritten.
+- `execute_burst` puts the caller's `SIGINT`, `SIGTERM` and `SIGHUP` handlers back however it ends, also when a remote run fails before it starts.
 - A cancelled local run also ends the children that left the process group of its command, such as detached sessions and the command of a nested run, before its slots are free.
 - A `gcp` run whose execution ends without task results names every missing `result-<key>.json`, the Cloud Run condition message and the last system log line, instead of only the last missing file.
 - A run routed to the local machine executes every `--extra-task` and judges all of them. A task key that is taken, and `--extra-task` with `--definition`, exit `2`. `--env` reaches extra tasks too.
