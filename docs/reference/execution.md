@@ -100,7 +100,9 @@ After a cancel or a tree mismatch the same call starts a new execution.
 A signal the process was started to ignore, as under `nohup`, stays ignored.
 
 - **Waiting for slots:** the run leaves the queue without starting the command.
-- **Local run:** the command's whole process group gets `SIGTERM` and after 5 seconds `SIGKILL`, and the slots are released once it is gone.
+- **Local run:** the command and its children get `SIGTERM` and after 5 seconds `SIGKILL`, and the slots are released once they are gone.
+  Children are the command's process group and every process that carries the run's mark `DOP_BURST_MARK_<run id>` (`-` written as `_`), so a detached session and the command of a nested run end too.
+  A process that leaves the group and also clears its environment is out of reach.
 - **Before `start`:** nothing is launched.
 - **During `start`:** `dop-burst` waits for `start` to return and cancels the execution it names.
 - **Remote run:** `backend.cancel()` is sent at once, also while a poll or a download hangs, and `dop-burst` waits 8 seconds at most for it.
@@ -132,6 +134,9 @@ A remote run with several tasks keeps the last object of each task as `{"tasks":
 A run with a `--label` is titled `<label> · <branch> @ <sha>` in its provider's UI, one without by its command.
 A nested `dop-burst` call passes its progress on to the run around it.
 `DOP_BURST_RUN_ID` names the run a command was started by, and `DOP_BURST_GROUP` the call it belongs to; runs that share a group belong together, and a caller that starts several runs for one purpose sets `DOP_BURST_GROUP` itself.
+A local command reads the number of worker slots granted to its run from `DOP_BURST_WORKERS`, which every task receives.
+The number can be lower than `--workers` when `--min-workers` or `local_workers` allows less.
+A run that holds no slot (`--ignore-slots`) and a remote run set no `DOP_BURST_WORKERS`.
 
 ## Exit codes
 

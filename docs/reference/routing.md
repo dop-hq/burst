@@ -64,6 +64,20 @@ Active runs write a PID-stamped JSON note to `~/.cache/dop/burst/runs/<run-id>.j
 `list_active_runs` checks liveness with `os.kill(pid, 0)` and prunes stale notes left by crashed processes.
 Free local workers equal `local_workers` minus the sum of `workers` held by live local runs (excluding the calling PID).
 
+A run takes `--workers` slots, or as few as `--min-workers` if no more are free.
+A large run, one with `--min-workers` below `--workers`, that still waits after its bound (10 minutes, or half of `--wait-timeout-min` if that is shorter) keeps free slots for itself: other runs may take only what exceeds its `--workers`.
+Among several such runs, the one waiting longest comes first.
+
+One exception lets a short run pass, because it does not delay the large run.
+It takes free slots despite the reservation when all of the following hold:
+
+- The oldest keeping run asks for more slots than are free.
+- The duration history holds an expected local duration for the short run.
+- Every held slot has an expected end that lies in the future.
+- The short run is expected to end no later than the first of those ends.
+
+Expected ends come from the duration history, so a short run that overruns its expectation can delay the large run.
+
 ## Three-tier cost brake and ledger
 
 Every remote run that started an execution, with or without a verdict, appends one locked JSON line to `~/.cache/dop/burst/cost.jsonl` with its UTC timestamp, `run_id`, `target`, `backend`, `cost_usd`, `duration_seconds`, `cpus`, `memory_gib`, and `exit_code`.

@@ -32,7 +32,8 @@ from dop_burst.bundle import (
 from dop_burst.cancel import (
     Cancelled,
     CancelSignals,
-    end_process_group,
+    command_mark,
+    end_command,
     send_cancel,
     wait_for_cancel,
 )
@@ -99,6 +100,8 @@ from dop_burst.wrapper import in_directory, parse_exit_line
 # The run a command was started by, and the call all runs of one group belong to
 RUN_ID_ENV = "DOP_BURST_RUN_ID"
 GROUP_ENV = "DOP_BURST_GROUP"
+# The number of local worker slots granted to the run, as its command reads it
+WORKERS_ENV = "DOP_BURST_WORKERS"
 # Polls in a row that may fail to read the provider before the run is given up
 MAX_UNREADABLE_POLLS = 10
 DEFAULT_EXPECTED_SECONDS = 300.0
@@ -720,7 +723,7 @@ def _run_local_with_cancel(
 ) -> int:
     """Execute a local subprocess in its own session, teeing its output to `log_path`.
 
-    A cancel signal or a `.cancel` mark ends the whole process group and returns `79`.
+    A cancel signal or a `.cancel` mark ends the command and its children and returns `79`.
     """
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -740,13 +743,14 @@ def _run_local_with_cancel(
                 if not quiet:
                     _write_std("stdout", text)
 
+    mark = command_mark(run_id)
     cancelled = _cancel_requested()
     returncode = 0
     if not cancelled:
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
-            env=env,
+            env={**env, mark: "1"},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -762,7 +766,7 @@ def _run_local_with_cancel(
                 time.sleep(0.1)
         finally:
             if cancelled or proc.poll() is None:
-                end_process_group(proc)
+                end_command(proc, mark)
         pump_thread.join(timeout=3.0)
         # Closing blocks while the pump still reads, as when a detached child holds the pipe.
         if proc.stdout is not None and not pump_thread.is_alive():
@@ -804,6 +808,7 @@ def _run_local_tasks(
     quiet: bool,
     err: Callable[[str], None],
     on_progress: Callable[[dict[str, Any]], None],
+    workers: int,
 ) -> int:
     """Run every task one after another in the slots of the run, and judge them together.
 
@@ -819,6 +824,10 @@ def _run_local_tasks(
     def _cancel_requested() -> bool:
         return signals.received or read_cancel_mark(cache_dir, run_id) is not None
 
+    # A run that holds no slot passes on no number, not even one it inherited.
+    env = {name: value for name, value in env.items() if name != WORKERS_ENV}
+    granted = {WORKERS_ENV: str(workers)} if workers else {}
+
     for index, task in enumerate(tasks):
         # A cancelled run heads no section; the call below reports the cancel and starts nothing.
         if index and not _cancel_requested():
@@ -826,7 +835,7 @@ def _run_local_tasks(
         code = _run_local_with_cancel(
             task.cmd,
             cwd=cwd,
-            env={**env, **task.env},
+            env={**env, **task.env, **granted},
             log_path=log_path,
             run_id=run_id,
             cache_dir=cache_dir,
@@ -1147,6 +1156,7 @@ def execute_burst(
                     quiet=quiet,
                     err=err,
                     on_progress=_local_progress,
+                    workers=held_units,
                 )
                 wall = time.monotonic() - started
                 if rc == 0:

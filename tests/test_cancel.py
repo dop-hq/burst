@@ -534,3 +534,91 @@ def test_the_watchdog_verdict_stands(tmp_path: Path) -> None:
     )
     assert code == 0
     _assert_booked_and_closed(tmp_path, 0)
+
+
+def test_sigterm_ends_children_in_sessions_of_their_own(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    # One child notes whether the slot is held when told to end, one ignores being told.
+    polite = f"""
+import fcntl, os, signal, sys, time
+
+def on_term(*_):
+    fd = os.open({str(cache / "slots" / "unit-0.lock")!r}, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = "free"
+    except BlockingIOError:
+        state = "held"
+    open({str(tmp_path / "slot-at-end")!r}, "w").write(state)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+print("up", flush=True)
+time.sleep(60)
+"""
+    stubborn = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('up', flush=True); time.sleep(60)"
+    )
+    command = f"""
+import os, subprocess, sys, time
+children = [
+    subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True
+    )
+    for code in ({polite!r}, {stubborn!r})
+]
+for child in children:
+    child.stdout.readline()
+open({str(tmp_path / "pids.tmp")!r}, "w").write(" ".join(str(c.pid) for c in children))
+os.replace({str(tmp_path / "pids.tmp")!r}, {str(tmp_path / "pids")!r})
+time.sleep(60)
+"""
+    burst = _start_local(tmp_path, cache, command)
+    pids: list[int] = []
+    try:
+        _wait_for((tmp_path / "pids").is_file)
+        pids = [int(p) for p in (tmp_path / "pids").read_text().split()]
+        burst.send_signal(signal.SIGTERM)
+        _, stderr = burst.communicate(timeout=10.0)
+
+        assert burst.returncode == CANCELLED_EXIT, stderr
+        assert [p for p in pids if _alive(p)] == []
+        assert (tmp_path / "slot-at-end").read_text() == "held"
+    finally:
+        burst.kill()
+        for pid in pids:
+            if _alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_sigterm_ends_the_command_of_a_nested_run(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    # The inner command leads a session of its own and ignores the signal, so the inner run
+    # is killed before it gets to end it.
+    inner = f"""
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open({str(tmp_path / "pids.tmp")!r}, "w").write(str(os.getpid()))
+os.replace({str(tmp_path / "pids.tmp")!r}, {str(tmp_path / "pids")!r})
+time.sleep(60)
+"""
+    command = f"""
+import subprocess, sys
+burst = [sys.executable, "-c", {_BURST_CLI!r}, "--local", "--ignore-slots", "--"]
+subprocess.run([*burst, sys.executable, "-c", {inner!r}])
+"""
+    burst = _start_local(tmp_path, cache, command)
+    pid = 0
+    try:
+        _wait_for((tmp_path / "pids").is_file)
+        pid = int((tmp_path / "pids").read_text())
+        burst.send_signal(signal.SIGTERM)
+        _, stderr = burst.communicate(timeout=10.0)
+
+        assert burst.returncode == CANCELLED_EXIT, stderr
+        assert not _alive(pid)
+    finally:
+        burst.kill()
+        if pid and _alive(pid):
+            os.kill(pid, signal.SIGKILL)

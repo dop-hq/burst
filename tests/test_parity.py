@@ -8,11 +8,13 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
+from dop_burst import slots
 from dop_burst.cli import app
 from dop_burst.cost import EXEC_META_FILE_ENV, write_exec_meta
 from dop_burst.policy import (
@@ -44,6 +46,7 @@ from dop_burst.slots import (
     record_wall_seconds,
     register_active_run,
     unregister_active_run,
+    wait_notes,
 )
 from dop_burst.testing.fake_backend import FakeBurstBackend
 from dop_burst.wrapper import run_wrapped_task
@@ -556,3 +559,58 @@ def test_request_cancel_remote_calls_backend(tmp_path: Path) -> None:
 def test_slot_wait_exit_constant() -> None:
     assert SLOT_WAIT_EXIT == 76
     assert CANCELLED_EXIT == 79
+
+
+@pytest.mark.parametrize(
+    ("expect_s", "passes"), [(10.0, True), (900.0, False), (None, False)], ids=str
+)
+def test_only_a_run_ending_before_every_holder_passes_a_waiting_large_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expect_s: float | None, passes: bool
+) -> None:
+    monkeypatch.setattr(slots, "SHORT_FIRST_SECONDS", 0.0)
+    cache = tmp_path / "cache"
+    holder = acquire_local_slots(
+        cache, run_id="holder", label="held", budget=4, need=2, expect_s=600.0
+    )
+    stop = threading.Event()
+
+    def _wait_large() -> None:
+        with pytest.raises(SlotWaitTimeout):
+            acquire_local_slots(
+                cache,
+                run_id="large",
+                label="large",
+                budget=4,
+                need=4,
+                min_need=3,
+                poll_s=0.02,
+                check_cancel=stop.is_set,
+            )
+
+    large = threading.Thread(target=_wait_large)
+    large.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not wait_notes(cache):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        acquire = partial(
+            acquire_local_slots,
+            cache,
+            run_id="small",
+            label="small",
+            budget=4,
+            need=1,
+            expect_s=expect_s,
+            wait_timeout_s=0.3,
+            poll_s=0.02,
+        )
+        if passes:
+            acquire().release()
+        else:
+            with pytest.raises(SlotWaitTimeout):
+                acquire()
+    finally:
+        stop.set()
+        large.join()
+        holder.release()

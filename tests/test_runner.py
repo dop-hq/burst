@@ -305,3 +305,31 @@ def test_a_short_task_does_not_end_the_longer_one(
     assert code == expected
     assert backend.cancelled_handles == []
     assert ("task run: ended without an exit code" in "".join(errors)) is (expected == 78)
+
+
+@pytest.mark.parametrize(("ignore_slots", "granted"), [(False, "2 2"), (True, "unset unset")])
+def test_local_command_learns_the_granted_workers(
+    tmp_path: Path, ignore_slots: bool, granted: str
+) -> None:
+    cache = tmp_path / "cache"
+    script = "import os; print(os.environ.get('DOP_BURST_WORKERS', 'unset'))"
+    cmd = [sys.executable, "-c", script]
+    # Three workers are asked for, and the budget grants two.
+    code, _ = execute_burst(
+        cmd=cmd,
+        extra_tasks=[TaskSpec(key="e2e", cmd=cmd)],
+        cwd=tmp_path,
+        policy=BurstPolicy(local_workers=2),
+        mode_override="never",
+        workers_needed=3,
+        ignore_slots=ignore_slots,
+        # An inherited value, as inside another run, never passes for a grant.
+        env={**os.environ, "DOP_BURST_WORKERS": "9"},
+        cache_dir=cache,
+        artifacts_out=tmp_path / "out",
+        write_err=lambda _: None,
+        quiet=True,
+    )
+    assert code == 0
+    log = (tmp_path / "out" / "log.txt").read_text(encoding="utf-8")
+    assert " ".join(line for line in log.splitlines() if not line.startswith("──")) == granted

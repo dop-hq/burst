@@ -525,7 +525,9 @@ def acquire_local_slots(
     announced = False
 
     def _write_note() -> None:
-        note_file.write_text(
+        # Replaced in one step: a reader drops a note it can only read half of.
+        tmp = note_file.with_suffix(".json.tmp")
+        tmp.write_text(
             json.dumps(
                 {
                     "run_id": run_id,
@@ -540,6 +542,7 @@ def acquire_local_slots(
             + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp, note_file)
 
     try:
         while True:

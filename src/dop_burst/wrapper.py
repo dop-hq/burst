@@ -73,9 +73,9 @@ def parse_exit_line(line: str, run_id: str) -> int | None:
     return int(m.group(1)) if m and m.group(2) == run_id else None
 
 
-def _find_marked_pids(mark: str) -> list[tuple[int, str]]:
-    """Find live Linux PIDs carrying `DOP_BURST_MARK=<mark>` in `/proc/<pid>/environ`."""
-    needle = f"{MARK_ENV}={mark}".encode()
+def find_marked_pids(mark: str, env_name: str = MARK_ENV) -> list[tuple[int, str]]:
+    """Find live Linux PIDs carrying `<env_name>=<mark>` in `/proc/<pid>/environ`."""
+    needle = f"{env_name}={mark}".encode()
     self_pid = os.getpid()
     found: list[tuple[int, str]] = []
     proc_root = Path("/proc")
@@ -103,7 +103,7 @@ def _find_marked_pids(mark: str) -> list[tuple[int, str]]:
 
 def cleanup_marked_processes(mark: str, grace_seconds: float = 2.0) -> list[str]:
     """Terminate all leftover processes carrying `DOP_BURST_MARK=<mark>`."""
-    initial = _find_marked_pids(mark)
+    initial = find_marked_pids(mark)
     if not initial:
         return []
     names = [comm for _, comm in initial]
@@ -114,10 +114,10 @@ def cleanup_marked_processes(mark: str, grace_seconds: float = 2.0) -> list[str]
             pass
     deadline = time.monotonic() + grace_seconds
     while time.monotonic() < deadline:
-        if not _find_marked_pids(mark):
+        if not find_marked_pids(mark):
             return names
         time.sleep(0.1)
-    for pid, _ in _find_marked_pids(mark):
+    for pid, _ in find_marked_pids(mark):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:

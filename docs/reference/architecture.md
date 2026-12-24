@@ -55,7 +55,7 @@ The `dop-burst` distribution holds the provider-neutral engine and no cloud back
 - `slots.py` tracks live local and remote runs in `~/.cache/dop/burst/runs/` and historical wall durations in `history.json`.
 - `cost.py` maintains the locked append-only spend ledger (`cost.jsonl`), evaluates the 3-tier cost brake, and exports `DOP_EXEC_META_FILE`.
 - `bundle.py` packages the git working tree through a throwaway index and verifies `tree.txt` against `expected_tree`.
-- `cancel.py` turns `SIGINT`, `SIGTERM`, and `SIGHUP` into a cancel, ends a local process group, and sends the remote cancel.
+- `cancel.py` turns `SIGINT`, `SIGTERM`, and `SIGHUP` into a cancel, ends a local command and its children, and sends the remote cancel.
 - `wrapper.py` marks descendant processes (`DOP_BURST_MARK`), terminates leftovers, and emits the `burst: exit=<code>` line.
 - `runner.py` orchestrates routing, local execution, crash re-attachment (`remote.json`), log polling, the 30-second watchdog, the booking of every remote ending, and multi-task verdicts.
 - `cli.py` exposes the single-command CLI `dop-burst` and mounts into `dop` as `dop burst`.

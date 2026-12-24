@@ -9,6 +9,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 ### Added
 
 - `https_clone_url` in `dop_burst.plugin` rewrites a git remote as an HTTPS URL without user name or token (`CONTRACT_VERSION = "1.4"`; a backend built against `1.4` needs a core at `1.4`).
+- A local command reads the number of worker slots granted to its run from `DOP_BURST_WORKERS`.
 - `BurstPoll.poll_error` reports a poll that could not read the provider; `RUN_RESERVE_SECONDS`, `SETUP_RESERVE_SECONDS` and `handle.meta["reserve_seconds"]` bound a run (`CONTRACT_VERSION = "1.3"`; a backend built against `1.3` needs a core at `1.3`).
 - The run history records the source tree, the machine size, the command time on the runner and the last progress report of a remote run.
 
@@ -28,6 +29,8 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - A token in the `origin` URL stays out of the RWX definition and of the `allowed_origins` rejection message.
 - **Breaking:** RWX without a definition file exits `78` when neither `options.repository` nor `origin` names a network remote, instead of cloning a placeholder repository.
 - `--setup` writes no policy file, so it cannot hide the one in force; it prints the snippet to merge. `--setup` and `--sync-image` without a target say what is missing.
+- A waiting large run no longer loses its slot reservation when another run reads its wait note while it is rewritten.
+- A cancelled local run also ends the children that left the process group of its command, such as detached sessions and the command of a nested run, before its slots are free.
 - A `gcp` run whose execution ends without task results names every missing `result-<key>.json`, the Cloud Run condition message and the last system log line, instead of only the last missing file.
 - A run routed to the local machine executes every `--extra-task` and judges all of them. A task key that is taken, and `--extra-task` with `--definition`, exit `2`. `--env` reaches extra tasks too.
 - A command started in a subdirectory runs in that directory on remote targets as it does locally; the runner needs a POSIX `sh` and no image rebuild.

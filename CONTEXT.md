@@ -49,6 +49,7 @@ The execution shell or Python runner around the command that unsets `CI` (unless
 
 **Mark**:
 The unique token exported in `DOP_BURST_MARK` so the wrapper locates and terminates every leftover descendant process via `/proc/<pid>/environ`, even detached sessions such as browser processes.
+A local run marks its command with a variable of its own (`DOP_BURST_MARK_<run id>`), which a cancel uses the same way.
 
 **Exit line**:
 The deterministic final line written by the wrapper after cleanup: `burst: exit=<code> run=<run id> (body ended, <k> processes left...)`.

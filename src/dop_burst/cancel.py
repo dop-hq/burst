@@ -1,4 +1,4 @@
-"""Operator cancel: signals, ending a local process group, and sending the remote cancel."""
+"""Operator cancel: signals, ending a local command, and sending the remote cancel."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from types import FrameType
 from typing import Any
 
 from dop_burst.protocols import BurstBackend, BurstHandle
+from dop_burst.wrapper import find_marked_pids
 
 CANCEL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # A caller that signals a run kills it 10 seconds later.
@@ -83,20 +84,54 @@ def _group_exists(pgid: int) -> bool:
     return True
 
 
-def end_process_group(proc: subprocess.Popen[bytes]) -> None:
-    """End every process in the group `proc` leads: `SIGTERM`, a grace period, `SIGKILL`."""
+def command_mark(run_id: str) -> str:
+    """Name the variable that marks every process of one local run.
+
+    Each run has a name of its own, so a run inside another keeps the mark of the outer one.
+    A shell drops a variable whose name is no identifier, hence the underscores.
+    """
+    return f"DOP_BURST_MARK_{run_id.replace('-', '_')}"
+
+
+def _marked_outside_group(env_name: str, pgid: int) -> list[int]:
+    found: list[int] = []
+    for pid, _ in find_marked_pids("1", env_name):
+        with suppress(OSError):
+            if os.getpgid(pid) != pgid:
+                found.append(pid)
+    return found
+
+
+def _signal_command(pgid: int, env_name: str, signum: signal.Signals) -> None:
     with suppress(OSError):
-        os.killpg(proc.pid, signal.SIGTERM)
-    deadline = time.monotonic() + KILL_GRACE_SECONDS
-    while time.monotonic() < deadline:
+        os.killpg(pgid, signum)
+    for pid in _marked_outside_group(env_name, pgid):
+        with suppress(OSError):
+            os.kill(pid, signum)
+
+
+def _wait_until_ended(proc: subprocess.Popen[bytes], env_name: str, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while True:
         proc.poll()  # an unreaped leader would keep the group alive
-        if not _group_exists(proc.pid):
-            return
+        if not _group_exists(proc.pid) and not _marked_outside_group(env_name, proc.pid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.05)
-    with suppress(OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=2.0)
+
+
+def end_command(proc: subprocess.Popen[bytes], env_name: str) -> None:
+    """End the command `proc` and its children: `SIGTERM`, a grace period, `SIGKILL`.
+
+    This takes the process group `proc` leads and every process that carries the mark
+    `env_name`, so a child in a session of its own ends too.
+    """
+    _signal_command(proc.pid, env_name, signal.SIGTERM)
+    if _wait_until_ended(proc, env_name, KILL_GRACE_SECONDS):
+        return
+    _signal_command(proc.pid, env_name, signal.SIGKILL)
+    _wait_until_ended(proc, env_name, 2.0)
 
 
 def send_cancel(
