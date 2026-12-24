@@ -127,7 +127,8 @@ class FakeBurstBackend:
         tree = self._trees.get(handle.execution_id, "")
         (dest_dir / "tree.txt").write_text(f"{tree}\n", encoding="utf-8")
         (dest_dir / "run.json").write_text(
-            json.dumps({"exit_code": self.exit_code, "tree": tree}) + "\n",
+            json.dumps({"exit_code": self.exit_code, "tree": tree, "duration_seconds": 1.25})
+            + "\n",
             encoding="utf-8",
         )
 

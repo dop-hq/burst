@@ -59,6 +59,10 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--prune`: remove cached run logs and remote records older than `--days <n>` days (default `14`).
 - `--version` / `-V`: print the installed version and discovered backend plugins.
 
+Each finished run is a line in `~/.cache/dop/burst/runs-history.jsonl`, which `--prune` keeps.
+A remote run records `tree` (the source tree it ran), `cpus`, `memory_gib`, `command_seconds` (the command's time on the runner) and the last `progress` report.
+`duration_seconds` less `command_seconds` is what start-up and collecting the results took.
+
 ## JSON output examples
 
 ```json

@@ -6,6 +6,10 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ## [Unreleased]
 
+### Added
+
+- The run history records the source tree, the machine size, the command time on the runner and the last progress report of a remote run.
+
 ### Fixed
 
 - A remote run that is cancelled or ends in a tree mismatch is booked in the cost ledger, so it counts against the limits.

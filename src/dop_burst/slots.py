@@ -83,6 +83,12 @@ class FinishedRun(BaseModel):
     commit_run: bool = False
     error: str = ""
     group: str = ""
+    # What a comparison across targets needs, beside `label`, `cmd` and `duration_seconds`.
+    tree: str = ""
+    cpus: int | None = None
+    memory_gib: int | None = None
+    command_seconds: float | None = None
+    progress: dict[str, Any] | None = None
 
 
 class SlotWaitTimeout(RuntimeError):

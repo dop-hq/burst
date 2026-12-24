@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from dop_burst.cost import read_cost_entries
+from dop_burst.plugin import PROGRESS_PREFIX
 from dop_burst.policy import BurstPolicy, BurstRoute, TargetPolicy
 from dop_burst.protocols import CANCELLED_EXIT, REMOTE_FAILED_EXIT, BurstHandle, BurstJobRequest
 from dop_burst.runner import execute_burst
@@ -62,6 +63,18 @@ def test_cancelled_remote_run_is_charged(tmp_path: Path) -> None:
 
     assert code == CANCELLED_EXIT
     _assert_charged(tmp_path, code)
+
+
+def test_history_holds_what_a_comparison_needs(tmp_path: Path) -> None:
+    progress = PROGRESS_PREFIX + '{"parts":{"vitest":{"total":3}}}\n'
+
+    _run(tmp_path, FakeBurstBackend(log_lines=[progress]))
+
+    [finished] = read_finished_runs(tmp_path / "cache")
+    assert len(finished.tree) == 40
+    assert finished.cpus and finished.memory_gib
+    assert finished.command_seconds == 1.25
+    assert finished.progress == {"parts": {"vitest": {"total": 3}}}
 
 
 def test_tree_mismatch_is_charged(tmp_path: Path) -> None:

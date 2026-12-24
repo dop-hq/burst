@@ -746,6 +746,8 @@ def execute_burst(
         else (persistent_run_dir / "log.txt")
     )
 
+    facts: dict[str, Any] = {}
+
     def _record_done(
         *,
         mode: Literal["local", "remote"],
@@ -786,6 +788,7 @@ def execute_burst(
                 commit_run=commit_run,
                 error=error,
                 group=group,
+                **facts,
             ),
         )
 
@@ -1059,6 +1062,7 @@ def execute_burst(
         remote_note_path = register_active_run(cache, remote_note)
         bundle = create_workspace_bundle(repo_root, bundle_dir)
         ckey = _content_key(bundle.expected_tree, all_tasks)
+        facts.update(tree=bundle.expected_tree, cpus=cpus, memory_gib=mem)
 
         if not fresh and custom_definition is None:
             reused = _find_finished_record(cache, ckey, decision.target_name)
@@ -1146,6 +1150,7 @@ def execute_burst(
             by_task[tkey] = data
             if len(all_tasks) > 1:
                 data = {"tasks": dict(by_task)}
+            facts["progress"] = data
             remote_note = remote_note.model_copy(update={"progress": data})
             assert remote_note_path is not None
             update_active_run(remote_note_path, remote_note)
@@ -1301,6 +1306,7 @@ def execute_burst(
         # Append secondary task logs behind `── <key> task ──` and collect per-task verdicts
         task_keys = [str(k) for k in handle.meta.get("task_keys", [t.key for t in all_tasks])]
         per_task_codes: list[int | None] = []
+        command_seconds: list[float] = []
         for idx, tkey in enumerate(task_keys):
             t_dir = art_dir if idx == 0 else (art_dir / f"task-{tkey}")
             if idx > 0 and (t_dir / "log.txt").is_file():
@@ -1312,6 +1318,8 @@ def execute_burst(
             if t_run_json.is_file():
                 try:
                     meta = json.loads(t_run_json.read_text(encoding="utf-8"))
+                    if isinstance(meta.get("duration_seconds"), int | float):
+                        command_seconds.append(float(meta["duration_seconds"]))
                     if isinstance(meta.get("exit_code"), int):
                         t_code = int(meta["exit_code"])
                 except Exception:
@@ -1326,6 +1334,10 @@ def execute_burst(
                     if t_out is not None and t_out.exit_code is not None:
                         t_code = t_out.exit_code
             per_task_codes.append(t_code)
+
+        if command_seconds:
+            # Tasks run side by side; the rest of the wall time is start-up and collection.
+            facts["command_seconds"] = max(command_seconds)
 
         infra_error = ""
         if last_poll is not None and last_poll.failed_infrastructure:
