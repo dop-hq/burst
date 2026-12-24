@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -23,7 +24,7 @@ from dop_burst.plugin import (
 )
 from dop_burst_gcp.backend import GcpBurstBackend
 from dop_burst_gcp.batch import execution_from_job, preempted_tasks
-from dop_burst_gcp.cloud_run import CloudRunClient
+from dop_burst_gcp.cloud_run import CloudRunClient, CloudRunError
 from dop_burst_gcp.image import CONTAINER_ENTRY_PY, _copy_image_includes
 from dop_burst_gcp.pricing import cost_for
 from dop_burst_gcp.spot import GcpSpotBurstBackend
@@ -129,7 +130,7 @@ def test_gcp_backend_caches_base_tree_streams_logs_and_fetches_artifacts(tmp_pat
     )
     h1 = backend.start(req1)
     assert len(run.ensured_jobs) == 1
-    assert run.ensured_jobs[0]["job_id"] == "dop-burst-base-2c-4g"
+    assert re.fullmatch(r"dop-burst-base-2c-4g-[0-9a-f]{8}", run.ensured_jobs[0]["job_id"])
     # Verify NO command strings were stuffed into Cloud Run env overrides
     assert set(run.runs[0]["env_vars"].keys()) == {"DOP_BURST_BUCKET", "DOP_BURST_RUN_ID"}
 
@@ -629,3 +630,78 @@ def test_an_unreadable_log_leaves_the_reason_without_a_line(
     monkeypatch.setattr(client, "_request_json", refuse)
 
     assert client.final_system_log(_EXECUTION) is None
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"image": "europe-docker.pkg.dev/p/other/runner:base"},
+        {"repo": "other"},
+        {"service_account": "other@p.iam.gserviceaccount.com"},
+        {"image_tag": "feature-login-page-blue-2"},
+    ],
+    ids=["image", "repo", "service_account", "long_tag"],
+)
+def test_targets_that_differ_in_what_the_job_holds_do_not_share_it(
+    tmp_path: Path, other: dict[str, str]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    run = FakeCloudRun()
+    backend = GcpBurstBackend(gcs=FakeGcs(), cloud_run=run)  # type: ignore[arg-type]
+    bundle = create_workspace_bundle(repo, tmp_path / "b")
+    cfg = {"project": "p", "image_tag": "feature-login-page-blue-1"}
+
+    for number, config in enumerate([cfg, {**cfg, **other}, cfg]):
+        backend.start(
+            BurstJobRequest(
+                run_id=f"r-{number}",
+                title="t",
+                bundle=bundle,
+                tasks=[TaskSpec(cmd=["pytest"], cpus=2, memory_gib=4)],
+                target_config=config,
+            )
+        )
+
+    first, second, again = (job["job_id"] for job in run.ensured_jobs)
+    assert first != second
+    assert first == again
+    # Cloud Run takes job ids of fewer than 50 characters
+    assert len(second) < 50
+
+
+@pytest.mark.parametrize("still_creating", [False, True], ids=["ready", "reconciling"])
+def test_a_job_another_run_creates_at_the_same_time_counts_as_existing(
+    monkeypatch: pytest.MonkeyPatch, still_creating: bool
+) -> None:
+    client = CloudRunClient(None)  # type: ignore[arg-type]
+    holds = {"image": "i", "resources": {"limits": {"cpu": "2", "memory": "4Gi"}}}
+    job = {
+        "name": "projects/p/locations/r/jobs/j",
+        "template": {"template": {"serviceAccount": "s", "containers": [holds]}},
+    }
+    # not there at first, then what the other run has created
+    seen: list[dict[str, Any] | None] = [None]
+    if still_creating:
+        seen.append({**job, "reconciling": True})
+    seen.append(job)
+
+    def conflict(method: str, url: str, body: Any = None) -> dict[str, Any]:
+        raise CloudRunError(f"Cloud Run {method} {url} failed (409): already exists", 409)
+
+    monkeypatch.setattr(client, "get_job", lambda *_: seen.pop(0))
+    monkeypatch.setattr(client, "_request_json", conflict)
+    monkeypatch.setattr("dop_burst_gcp.cloud_run.time.sleep", lambda _: None)
+
+    ensured = client.ensure_job(
+        project="p",
+        region="r",
+        job_id="j",
+        image="i",
+        cpus=2,
+        memory_gib=4,
+        service_account="s",
+    )
+
+    assert ensured == job
+    assert not seen

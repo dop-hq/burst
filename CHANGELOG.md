@@ -28,6 +28,9 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Fixed
 
+- A `gcp` run no longer starts with the image or service account of another target: the Cloud Run job name ends in a hash of image, `repo` and service account. Jobs under the earlier names stay in the project unused and can be deleted.
+- Two `gcp` runs that create the same job at the same time both go on instead of one exiting `78` on HTTP 409.
+- A run with `--workers` above `1` and no `--min-workers` reserves slots too, so a stream of small runs no longer holds it back until exit `76`.
 - Parallel runs that together exceed a limit no longer all start remotely: the cost brake checks and registers a run under one lock.
 - A run that loses the free slot it saw decides its route once more instead of only waiting.
 - A split run on `gcp` is estimated at the largest task size, which every task starts with, and a `--definition` run on RWX at the tasks and runner sizes of its file.

@@ -13,6 +13,7 @@ Both checks therefore need a runner that shares the test host's filesystem, such
 A task that asks for more than 8 vCPUs fails before anything is uploaded.
 
 - **Task size:** every task of a run starts with the largest `cpus` and `memory_gib` among them, and is estimated and booked at that size.
+- **Job per image:** the job name holds the tag, task size and a hash of the image, `options.repo` and service account, so targets that differ there never share a job, and runs that create the same job at the same time all go on.
 - **Time limit:** the runner ends the command at the task timeout (exit `124`); the Cloud Run task timeout is 10 minutes longer so that setup and upload fit.
 - **Lost results:** an execution that completes without a task's `result-<key>.json` exits `78`; the `error` names every such file, what the execution's failed conditions (or else its `Completed` condition) say, and the newest system log line of the execution, such as `Billing disabled. Shutting down instance.`
 - **System log access:** that line comes from Cloud Logging and needs `roles/logging.viewer` (or another role with `logging.logEntries.list`) for the local `gcloud` account; the `error` leaves it out when the log is unreadable or does not hold the line yet.

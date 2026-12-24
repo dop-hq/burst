@@ -529,7 +529,7 @@ def acquire_local_slots(
     now_start = time.time()
     deadline = time.monotonic() + max(0.0, wait_timeout_s)
     keep_from = (
-        now_start + min(SHORT_FIRST_SECONDS, wait_timeout_s / 2.0) if want > fewest else None
+        now_start + min(SHORT_FIRST_SECONDS, wait_timeout_s / 2.0) if want > 1 else None
     )
     note_file = wdir / f"{run_id}.json"
     admit_file = directory / "admit.lock"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sys
@@ -58,12 +59,17 @@ def _billed_seconds(execution: Mapping[str, Any], started_at: float) -> float:
         return max(0.0, time.time() - started_at)
 
 
-def _job_id_for(cpus: int, memory_gib: int, tag: str) -> str:
+def _job_id_for(
+    cpus: int, memory_gib: int, tag: str, *, image: str, repo: str, service_account: str
+) -> str:
+    """Name the job after all it holds, so runs that differ there never share one."""
     safe_tag = (
         "".join(c if c.isalnum() or c == "-" else "-" for c in tag.lower())[:20].strip("-")
         or "base"
     )
-    return f"dop-burst-{safe_tag}-{cpus}c-{memory_gib}g"
+    holds = json.dumps([image, repo, service_account])
+    digest = hashlib.sha256(holds.encode("utf-8")).hexdigest()[:8]
+    return f"dop-burst-{safe_tag}-{cpus}c-{memory_gib}g-{digest}"
 
 
 def _missing_results(task_keys: Sequence[str]) -> str:
@@ -222,7 +228,9 @@ class GcpBurstBackend:
         sa_email = str(
             req.target_config.get("service_account") or runner_service_account_email(project)
         )
-        job_id = _job_id_for(cpus, memory_gib, tag)
+        job_id = _job_id_for(
+            cpus, memory_gib, tag, image=image_uri, repo=repo, service_account=sa_email
+        )
         # The platform counts from before the download, the runner from the command's start.
         platform_timeout = timeout_seconds + SETUP_RESERVE_SECONDS
         self._run.ensure_job(

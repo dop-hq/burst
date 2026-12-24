@@ -36,6 +36,7 @@ from dop_burst.runner import decide_route, execute_burst, push_waiting_run, requ
 from dop_burst.slots import (
     ActiveRun,
     FinishedRun,
+    SlotGrant,
     SlotWaitTimeout,
     acquire_local_slots,
     kept_from,
@@ -614,3 +615,59 @@ def test_only_a_run_ending_before_every_holder_passes_a_waiting_large_run(
         stop.set()
         large.join()
         holder.release()
+
+
+def test_a_run_needing_several_workers_starts_despite_a_stream_of_small_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(slots, "SHORT_FIRST_SECONDS", 0.2)
+    cache = tmp_path / "cache"
+
+    def small(run_id: str) -> SlotGrant:
+        return acquire_local_slots(
+            cache,
+            run_id=run_id,
+            label="small",
+            budget=4,
+            need=1,
+            wait_timeout_s=0.05,
+            poll_s=0.01,
+        )
+
+    running = small("small-0")
+    started = threading.Event()
+
+    def large() -> None:
+        grant = acquire_local_slots(
+            cache,
+            run_id="large",
+            label="large",
+            budget=4,
+            need=4,
+            wait_timeout_s=10.0,
+            poll_s=0.01,
+        )
+        started.set()
+        grant.release()
+
+    thread = threading.Thread(target=large)
+    thread.start()
+    try:
+        # Each small run starts before the one before it ends, so a slot is always held.
+        until = time.monotonic() + 3.0
+        number = 0
+        while not started.is_set() and time.monotonic() < until:
+            number += 1
+            try:
+                following = small(f"small-{number}")
+            except SlotWaitTimeout:
+                following = None
+            running.release()
+            if following is None:
+                started.wait(1.0)
+                break
+            running = following
+        assert started.is_set()
+    finally:
+        running.release()
+        thread.join()

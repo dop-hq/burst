@@ -72,7 +72,7 @@ Active runs write a PID-stamped JSON note to `~/.cache/dop/burst/runs/<run-id>.j
 Free local workers equal `local_workers` minus the sum of `workers` held by live local runs (excluding the calling PID).
 
 A run takes `--workers` slots, or as few as `--min-workers` if no more are free.
-A large run, one with `--min-workers` below `--workers`, that still waits after its bound (10 minutes, or half of `--wait-timeout-min` if that is shorter) keeps free slots for itself: other runs may take only what exceeds its `--workers`.
+A large run, one that asks for more than one slot, with or without `--min-workers`, that still waits after its bound (10 minutes, or half of `--wait-timeout-min` if that is shorter) keeps free slots for itself: other runs may take only what exceeds its `--workers`.
 Among several such runs, the one waiting longest comes first.
 
 One exception lets a short run pass, because it does not delay the large run.

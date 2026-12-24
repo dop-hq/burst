@@ -17,6 +17,14 @@ LOG_ENTRIES_URL = "https://logging.googleapis.com/v2/entries:list"
 _LOG_PAGES = 3
 
 
+class CloudRunError(RuntimeError):
+    """A request the API refused, with its HTTP status."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class CloudRunClient:
     """Direct Cloud Run Admin v2 client for managing jobs and executions."""
 
@@ -51,8 +59,8 @@ class CloudRunClient:
                     self._tokens.invalidate()
                     continue
                 detail = exc.read().decode("utf-8", errors="replace")
-                raise RuntimeError(
-                    f"Cloud Run {method} {url} failed ({exc.code}): {detail}"
+                raise CloudRunError(
+                    f"Cloud Run {method} {url} failed ({exc.code}): {detail}", exc.code
                 ) from exc
         raise AssertionError("unreachable")
 
@@ -134,37 +142,51 @@ class CloudRunClient:
             }
         }
         existing = self.get_job(project, region, job_id)
-        if existing is not None:
-            tpl = existing.get("template", {}).get("template", {})
-            containers = tpl.get("containers", [{}])
-            c0 = containers[0] if containers else {}
-            limits = c0.get("resources", {}).get("limits", {})
-            if (
-                c0.get("image") == image
-                and str(limits.get("cpu")) == str(cpus)
-                and str(limits.get("memory")) == f"{memory_gib}Gi"
-                and tpl.get("serviceAccount") == service_account
-            ):
-                return existing
-            url = f"{RUN_API_BASE}/projects/{project}/locations/{region}/jobs/{job_id}"
-            op = self._request_json("PATCH", url, desired_spec)
-            self._wait_operation(op)
-            return existing
+        if existing is None:
+            url = f"{RUN_API_BASE}/projects/{project}/locations/{region}/jobs?jobId={job_id}"
+            try:
+                return self._create_job(url, desired_spec)
+            except CloudRunError as exc:
+                if exc.status != 409:
+                    raise
+                # another run created it since the look above
+                existing = self.get_job(project, region, job_id)
+                if existing is None:
+                    raise
 
-        url = f"{RUN_API_BASE}/projects/{project}/locations/{region}/jobs?jobId={job_id}"
-        last_err: Exception | None = None
+        # a job another run is still creating or updating cannot be executed yet
+        deadline = time.monotonic() + 120.0
+        while existing.get("reconciling") and time.monotonic() < deadline:
+            time.sleep(1.5)
+            existing = self.get_job(project, region, job_id) or existing
+        tpl = existing.get("template", {}).get("template", {})
+        containers = tpl.get("containers", [{}])
+        c0 = containers[0] if containers else {}
+        limits = c0.get("resources", {}).get("limits", {})
+        if (
+            c0.get("image") == image
+            and str(limits.get("cpu")) == str(cpus)
+            and str(limits.get("memory")) == f"{memory_gib}Gi"
+            and tpl.get("serviceAccount") == service_account
+        ):
+            return existing
+        url = f"{RUN_API_BASE}/projects/{project}/locations/{region}/jobs/{job_id}"
+        op = self._request_json("PATCH", url, desired_spec)
+        self._wait_operation(op)
+        return existing
+
+    def _create_job(self, url: str, spec: dict[str, Any]) -> dict[str, Any]:
         for attempt in range(3):
             try:
-                op = self._request_json("POST", url, desired_spec)
+                op = self._request_json("POST", url, spec)
                 return self._wait_operation(op)
             except RuntimeError as exc:
-                last_err = exc
+                # a service account just created takes a moment to be known
                 if attempt < 2 and "service account" in str(exc).lower():
                     time.sleep(5.0)
                     continue
                 raise
-        assert last_err is not None
-        raise last_err
+        raise AssertionError("unreachable")
 
     def run_job(
         self,
