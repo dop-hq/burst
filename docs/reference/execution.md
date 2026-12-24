@@ -91,9 +91,9 @@ Every ending of the run closes that record: a verdict, a cancel, a tree mismatch
 Every ending also books the cost in the ledger, from the provider's measurement or else from the estimate for the time since the start.
 The entry's `cpus` and `memory_gib` are those of the largest task started.
 A record stays open only when `dop-burst` is killed outright, and a restarted call with the same content key on the same target within 60 minutes then re-attaches to that execution instead of paying for a second run.
-A call whose execution has finished with a verdict within that time reuses its result, unless `--fresh` is passed.
+A call whose execution has finished green (exit `0`) within that time reuses its result, unless `--fresh` is passed.
 An image rebuilt under the same tag leaves the content key as it is, so pass `--fresh` after `--sync-image`.
-After a cancel or a tree mismatch the same call starts a new execution.
+After a non-zero exit, a cancel, or a tree mismatch, the same call starts a new execution.
 
 ## Cancellation
 

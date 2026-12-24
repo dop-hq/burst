@@ -307,6 +307,43 @@ def test_the_same_call_reuses_the_finished_run(tmp_path: Path) -> None:
     assert len(fake.started_requests) == 1
 
 
+def test_a_red_result_is_not_reused(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    fake = FakeBurstBackend(exit_code=1)
+    policy = _policy(options={"image_tag": "base", "prepare_cmd": ["true"]})
+
+    codes = [
+        _run(["pytest"], repo / "a", tmp_path, policy=policy, backend=fake)[0] for _ in range(2)
+    ]
+
+    assert codes == [1, 1]
+    assert len(fake.started_requests) == 2
+
+
+def test_a_call_reattaches_to_a_run_in_progress(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    fake = FakeBurstBackend(exit_code=0)
+    policy = _policy(options={"image_tag": "base", "prepare_cmd": ["true"]})
+    cache = tmp_path / "cache"
+
+    code, _ = _run(["pytest"], repo / "a", tmp_path, policy=policy, backend=fake)
+    assert code == 0
+    assert len(fake.started_requests) == 1
+
+    rec_files = list((cache / "remote-records").glob("*.json"))
+    assert len(rec_files) == 1
+    raw = json.loads(rec_files[0].read_text(encoding="utf-8"))
+    raw["finished"] = False
+    raw.pop("exit_code", None)
+    raw.pop("artifacts_dir", None)
+    rec_files[0].write_text(json.dumps(raw), encoding="utf-8")
+
+    code, err = _run(["pytest"], repo / "a", tmp_path, policy=policy, backend=fake)
+    assert code == 0
+    assert len(fake.started_requests) == 1
+    assert "re-attaching to" in err
+
+
 def test_another_directory_does_not_reuse_the_result(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     fake = FakeBurstBackend()

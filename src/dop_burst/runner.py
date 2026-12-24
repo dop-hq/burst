@@ -239,7 +239,7 @@ def _find_finished_record(
     content_key: str,
     target_name: str,
 ) -> tuple[BurstHandle, int, Path] | None:
-    """Find a recent finished remote run for the same tree and tasks with cached artifacts."""
+    """Find a recent green finished remote run for the same tree and tasks with cached artifacts."""
     rec_dir = _remote_records_dir(cache_dir)
     if not rec_dir.is_dir():
         return None
@@ -256,7 +256,7 @@ def _find_finished_record(
         if now - float(raw.get("saved_at", 0.0)) > RESUME_MAX_AGE_SECONDS:
             continue
         exit_code = raw.get("exit_code")
-        if not isinstance(exit_code, int) or exit_code in {REMOTE_FAILED_EXIT, CANCELLED_EXIT}:
+        if type(exit_code) is not int or exit_code != 0:
             continue
         art_raw = raw.get("artifacts_dir")
         if not isinstance(art_raw, str) or not Path(art_raw).is_dir():
