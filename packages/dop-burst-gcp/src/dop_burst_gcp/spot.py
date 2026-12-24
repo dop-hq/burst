@@ -8,6 +8,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from dop_burst.plugin import (
+    RUN_RESERVE_SECONDS,
+    SETUP_RESERVE_SECONDS,
     BurstHandle,
     BurstJobRequest,
     BurstPoll,
@@ -108,7 +110,7 @@ class GcpSpotBurstBackend(GcpBurstBackend):
             "environment": {
                 "variables": {"DOP_BURST_BUCKET": bucket, "DOP_BURST_RUN_ID": req.run_id}
             },
-            "maxRunDuration": f"{timeout_seconds + 600}s",
+            "maxRunDuration": f"{timeout_seconds + SETUP_RESERVE_SECONDS}s",
         }
         if retries > 0:
             task_spec["maxRetryCount"] = retries
@@ -133,7 +135,15 @@ class GcpSpotBurstBackend(GcpBurstBackend):
         safe = re.sub(r"[^a-z0-9-]", "-", req.run_id.lower())
         job_id = f"dop-{safe}-{int(time.time()) % 100000}"[:63].rstrip("-")
         name, url = self._run.create_job(project=project, region=region, job_id=job_id, job=job)
-        return name, url, {"job_id": job_id, "machine_type": machine}
+        # The core's deadline must leave room for the wait for a VM and for every retry.
+        start_minutes = float(options.get("start_timeout_minutes", START_TIMEOUT_MINUTES))
+        reserve = (
+            RUN_RESERVE_SECONDS
+            + max(0, retries) * (timeout_seconds + SETUP_RESERVE_SECONDS)
+            + start_minutes * 60
+        )
+        meta = {"job_id": job_id, "machine_type": machine, "reserve_seconds": reserve}
+        return name, url, meta
 
     def estimate_cost_usd(
         self,

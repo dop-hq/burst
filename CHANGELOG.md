@@ -8,6 +8,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Added
 
+- `BurstPoll.poll_error` reports a poll that could not read the provider; `RUN_RESERVE_SECONDS`, `SETUP_RESERVE_SECONDS` and `handle.meta["reserve_seconds"]` bound a run (`CONTRACT_VERSION = "1.3"`; a backend built against `1.3` needs a core at `1.3`).
 - The run history records the source tree, the machine size, the command time on the runner and the last progress report of a remote run.
 
 ### Changed
@@ -20,6 +21,9 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - A remote run without `--definition` whose `tree.txt` is missing or empty exits `78` instead of passing unchecked, and the tree of every task is checked.
 - Files an earlier run left in `--artifacts-out` no longer reach the verdict, and the same call with the same `--artifacts-out` no longer exits `78`.
 - `--definition` with several green tasks exits `0`, the watchdog works for several tasks on RWX, and an exit line split across two polls or printed after output without a final newline is found.
+- A remote run ends with `78` after 10 unreadable polls in a row, or 30 minutes past its task timeout, instead of polling forever.
+- A command that exceeds its limit ends with `124` and keeps its artifacts on Cloud Run and RWX.
+- A closed `stdout` or `stderr` no longer blocks a local run or abandons a remote one.
 - A remote run that is cancelled or ends in a tree mismatch is booked in the cost ledger, so it counts against the limits.
 - A progress line of up to 32,000 characters is read, so a run that names several red tests keeps its live entry current. A longer one is dropped and never lands in the log.
 - A task beside another on RWX reports its progress: its `burst: progress=` lines keep their form where the log prefixes lines with the task key. `PROGRESS_PREFIX` is part of `dop_burst.plugin`.

@@ -15,6 +15,8 @@ Import each symbol below from `dop_burst.plugin`, never from the internal module
         - CANCELLED_EXIT
         - TIMEOUT_EXIT
         - WATCHDOG_GRACE_SECONDS
+        - SETUP_RESERVE_SECONDS
+        - RUN_RESERVE_SECONDS
         - TaskSpec
         - WorkspaceBundle
         - BurstJobRequest

@@ -16,6 +16,8 @@ from typing import Any
 from dop_burst.plugin import (
     CONTRACT_VERSION,
     PROGRESS_PREFIX,
+    RUN_RESERVE_SECONDS,
+    SETUP_RESERVE_SECONDS,
     BurstHandle,
     BurstJobRequest,
     BurstPoll,
@@ -43,9 +45,37 @@ from dop_burst_rwx.sizing import (
     rwx_timeout_minutes,
 )
 
+# A hung CLI call must not outlast the run's deadline
+QUERY_TIMEOUT_SECONDS = 60.0
+DOWNLOAD_TIMEOUT_SECONDS = 600.0
+
 
 def _rwx_bin(target_config: Mapping[str, Any]) -> str:
     return str(target_config.get("rwx_bin", "rwx"))
+
+
+def _read_results(
+    rwx: str, execution_id: str, task_key: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The `rwx results` answer for one task, or why it tells nothing about the task."""
+    try:
+        proc = subprocess.run(
+            [rwx, "results", execution_id, "--task", task_key, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=QUERY_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"rwx results timed out after {QUERY_TIMEOUT_SECONDS:g}s"
+    parsed = parse_rwx_json(proc.stdout)
+    # A failed task may exit non-zero and still report its state.
+    if parsed is not None and (
+        proc.returncode == 0 or parsed.get("CompletedAt") or parsed.get("Status")
+    ):
+        return parsed, None
+    lines = proc.stderr.strip().splitlines()
+    return None, f"rwx results failed ({lines[-1] if lines else f'exit {proc.returncode}'})"
 
 
 def _init_keys_for(task_key: str) -> tuple[str, str, str]:
@@ -121,18 +151,22 @@ class RwxBurstBackend:
         artifacts_expected = True
         task_keys: list[str]
         task_cpus: dict[str, int] = {}
+        reserve = RUN_RESERVE_SECONDS
 
         try:
             if custom_def_raw:
                 artifacts_expected = False
                 src_path = Path(str(custom_def_raw))
-                timeout_min = rwx_timeout_minutes(
-                    max((t.timeout_seconds for t in req.tasks), default=600)
-                )
+                limit = max((t.timeout_seconds for t in req.tasks), default=600)
                 wrapped_text, task_keys = wrap_custom_definition(
                     src_path.read_text(encoding="utf-8"),
-                    timeout_min,
+                    limit,
+                    rwx_timeout_minutes(limit + SETUP_RESERVE_SECONDS),
                     req.run_id,
+                )
+                # Tasks of a definition may depend on each other and run one after another.
+                reserve = RUN_RESERVE_SECONDS + (len(task_keys) - 1) * (
+                    limit + SETUP_RESERVE_SECONDS
                 )
                 rwx_dir.mkdir(parents=True, exist_ok=True)
                 temp_def_path = rwx_dir / (
@@ -178,7 +212,7 @@ class RwxBurstBackend:
                     cmd_key, cpu_key, to_key = _init_keys_for(task.key)
                     fitted = fit_rwx_cpus(task.cpus, task_key=task.key)
                     task_cpus[task.key] = fitted
-                    to_min = rwx_timeout_minutes(task.timeout_seconds)
+                    to_min = rwx_timeout_minutes(task.timeout_seconds + SETUP_RESERVE_SECONDS)
                     init_args.extend(
                         [
                             "--init",
@@ -243,6 +277,7 @@ class RwxBurstBackend:
                 "task_keys": task_keys,
                 "task_cpus": task_cpus,
                 "artifacts_expected": artifacts_expected,
+                "reserve_seconds": reserve,
             },
         )
 
@@ -263,15 +298,11 @@ class RwxBurstBackend:
         log_chunks: dict[str, str] = {}
         tasks_out: dict[str, TaskOutcome] = {}
         all_done = True
+        poll_error: str | None = None
 
         for tkey in task_keys:
-            res_proc = subprocess.run(
-                [rwx, "results", handle.execution_id, "--task", tkey, "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            res_json = parse_rwx_json(res_proc.stdout)
+            res_json, unreadable = _read_results(rwx, handle.execution_id, tkey)
+            poll_error = unreadable or poll_error
             open_state = still_open(res_json)
             task_done = open_state is False
             if not task_done:
@@ -281,14 +312,18 @@ class RwxBurstBackend:
             wrapper_exit_at: float | None = None
 
             with tempfile.TemporaryDirectory(prefix="dop-burst-rwx-log-") as tmpdir:
-                log_proc = subprocess.run(
-                    [rwx, "logs", handle.execution_id, "--task", tkey, "--output", tmpdir],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                try:
+                    got_log = subprocess.run(
+                        [rwx, "logs", handle.execution_id, "--task", tkey, "--output", tmpdir],
+                        capture_output=True,
+                        text=True,
+                        timeout=QUERY_TIMEOUT_SECONDS,
+                        check=False,
+                    ).returncode == 0
+                except subprocess.TimeoutExpired:
+                    got_log = False
                 log_file = Path(tmpdir) / f"{tkey}.log"
-                if log_proc.returncode == 0 and log_file.is_file():
+                if got_log and log_file.is_file():
                     raw = log_file.read_text(encoding="utf-8", errors="replace")
                     body = extract_body_lines(raw)
                     seen = new_cursor.get(tkey, 0)
@@ -327,6 +362,7 @@ class RwxBurstBackend:
 
         return BurstPoll(
             done=all_done,
+            poll_error=poll_error,
             tasks=tasks_out,
             log_chunks=log_chunks,
             cursor=new_cursor,
@@ -362,6 +398,7 @@ class RwxBurstBackend:
                     ],
                     capture_output=True,
                     text=True,
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
                     check=False,
                 )
                 tar_path = _find_tar_file(Path(tmpdir))

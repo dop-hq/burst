@@ -6,7 +6,7 @@ from typing import Any
 
 import yaml
 
-from dop_burst.plugin import EXIT_LINE_PREFIX, MARK_ENV, TaskSpec
+from dop_burst.plugin import EXIT_LINE_PREFIX, MARK_ENV, TIMEOUT_EXIT, TaskSpec
 
 COPY_PREFIX = ".dop-burst-rwx-"
 SCRIPT_END = "DOP_BURST_RWX_SCRIPT_END"
@@ -78,6 +78,19 @@ def _end_body_statements(
     return lines
 
 
+def _limited(command: str, timeout_seconds: int) -> str:
+    """Prefix `command` so that it ends after `timeout_seconds`, keeping its process group."""
+    return f"timeout --foreground -k 2 {timeout_seconds} {command}"
+
+
+def _timeout_status(timeout_seconds: int) -> str:
+    """Report a command that had to be killed (`137`) at its limit as timed out."""
+    return (
+        f'if [ "$s" -eq 137 ] && [ $((SECONDS - C)) -ge {timeout_seconds} ]; '
+        f"then s={TIMEOUT_EXIT}; fi"
+    )
+
+
 def build_rwx_remote_line(task: TaskSpec, run_id: str) -> str:
     """Build the shell payload passed to RWX `--init cmd=...` / `e2e-cmd=...`.
 
@@ -86,6 +99,7 @@ def build_rwx_remote_line(task: TaskSpec, run_id: str) -> str:
     - `git add -A` so `git ls-files` sees renamed/moved files after RWX's working-tree-only patch
     - Throwaway index tree hash excluding `.rwx` written to `$RWX_ARTIFACTS/run/tree.txt`
     - Process substitution `> >(tee -a ...)` instead of `| tee` so orphan children cannot deadlock
+    - `timeout` at `task.timeout_seconds`, so the task outlives its command and keeps artifacts
     - `/proc/*/environ` `DOP_BURST_MARK` cleanup + `run.json` + deterministic `burst: exit=<code>`
     """
     quoted_cmd = " ".join(shell_quote(arg) for arg in task.cmd)
@@ -114,11 +128,13 @@ def build_rwx_remote_line(task: TaskSpec, run_id: str) -> str:
             "T=",
             'M="$$.$RANDOM"',
             "s=0",
+            "C=$SECONDS",
             (
-                f'{MARK_ENV}="$M" {quoted_cmd} '
+                f'{MARK_ENV}="$M" {_limited(quoted_cmd, task.timeout_seconds)} '
                 f"> >(tee -a {log_file}) 2>&1 || s=$?"
             ),
             "T=$!",
+            _timeout_status(task.timeout_seconds),
             *_end_body_statements(run_id, log_file, write_run_json=True),
             'exit "$s"',
         ]
@@ -173,7 +189,7 @@ def generate_default_ci_yml(repo_https_url: str, *, base_image: str = "ubuntu:24
     )
 
 
-def wrap_custom_script(script: str, run_id: str) -> str:
+def wrap_custom_script(script: str, run_id: str, timeout_seconds: int) -> str:
     """Wrap a custom task `run:` script in a single-quoted heredoc + cleanup + exit line."""
     body = script.rstrip("\n")
     lines = [
@@ -184,7 +200,9 @@ def wrap_custom_script(script: str, run_id: str) -> str:
         body,
         SCRIPT_END,
         "s=0",
-        f'{MARK_ENV}="$M" bash -e -o pipefail "$F" || s=$?',
+        "C=$SECONDS",
+        f'{MARK_ENV}="$M" {_limited('bash -e -o pipefail "$F"', timeout_seconds)} || s=$?',
+        _timeout_status(timeout_seconds),
         'rm -f "$F"',
         *_end_body_statements(run_id, None, write_run_json=False),
         'exit "$s"',
@@ -194,7 +212,7 @@ def wrap_custom_script(script: str, run_id: str) -> str:
 
 
 def wrap_custom_definition(
-    yaml_text: str, timeout_minutes: int, run_id: str
+    yaml_text: str, timeout_seconds: int, task_timeout_minutes: int, run_id: str
 ) -> tuple[str, list[str]]:
     """Wrap every task with a `run:` field in an arbitrary RWX YAML definition."""
     doc: Any = yaml.safe_load(yaml_text)
@@ -204,8 +222,8 @@ def wrap_custom_definition(
     for task in doc["tasks"]:
         if not isinstance(task, dict) or "run" not in task:
             continue
-        task["run"] = wrap_custom_script(str(task["run"]), run_id)
-        task["timeout"] = f"{timeout_minutes}m"
+        task["run"] = wrap_custom_script(str(task["run"]), run_id, timeout_seconds)
+        task["timeout"] = f"{task_timeout_minutes}m"
         keys.append(str(task.get("key", f"task-{len(keys)}")))
     if not keys:
         raise ValueError("RWX definition has no task with a run: script to watch")

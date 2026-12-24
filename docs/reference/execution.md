@@ -14,7 +14,7 @@ sequenceDiagram
     C->>C: Create bundle & expected_tree (throwaway index, excl. .rwx)
     C->>B: start(BurstJobRequest)
     B-->>C: BurstHandle -> saved to remote.json
-    loop poll until done or watchdog
+    loop poll until done, watchdog, or deadline
         C->>B: poll(handle, cursor)
         B-->>C: BurstPoll (new log chunks, task status)
     end
@@ -54,6 +54,23 @@ Every remote task executes inside the `dop-burst` wrapper (`wrapper.py` or `defi
 - Locally, `runner.py` starts a 30-second watchdog timer when the exit line appears in the live log, or when the backend reports it as `wrapper_exit_code`, and calls `backend.cancel()` if the remote task stays open past the grace window.
 - In a run with several tasks the watchdog waits until every open task has printed its exit line, so a short task never ends a longer one.
 - A run without a verdict (`78`) records which task gave none, and why, as `error`.
+
+## Deadlines and unreadable polls
+
+Every remote run ends, whether or not its backend can be read.
+
+- A poll is unreadable when `backend.poll()` raises or returns `poll_error`, for example after an expired login, a deleted run, or a lost network.
+- After 10 unreadable polls in a row (`MAX_UNREADABLE_POLLS`) the run is cancelled and exits `78` with the last backend error.
+- A run still without a result `RUN_RESERVE_SECONDS` (30 minutes) after its longest task timeout is cancelled and exits `78`.
+- A backend whose executions rightly outlast that, such as a retried `gcp-spot` task or a `--definition` with dependent tasks, names a longer reserve in `handle.meta["reserve_seconds"]`.
+- A run given up is charged from its start and not re-attached.
+
+A command that exceeds its own limit exits `124` with its artifacts, because the platform allows each task `SETUP_RESERVE_SECONDS` (10 minutes) beyond that limit for setup, cleanup, and upload.
+
+## Closed output
+
+When the reader of `stdout` or `stderr` goes away, as in `dop-burst -- cmd | head -1`, `dop-burst` discards further echo and carries on.
+The command's output is still drained into the log, a remote run is polled to its end, and the exit code stays the command's.
 
 ## Crash re-attachment and cancellation
 

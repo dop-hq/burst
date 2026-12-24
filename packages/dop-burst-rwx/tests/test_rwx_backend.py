@@ -8,14 +8,23 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fake_rwx import create_fake_rwx
 
+from dop_burst.bundle import create_workspace_bundle
 from dop_burst.policy import BurstPolicy, BurstRoute, CostLimits, TargetPolicy
-from dop_burst.protocols import REMOTE_FAILED_EXIT, TaskSpec
+from dop_burst.protocols import (
+    REMOTE_FAILED_EXIT,
+    BurstHandle,
+    BurstJobRequest,
+    BurstPoll,
+    TaskSpec,
+)
 from dop_burst.runner import decide_route, execute_burst
 from dop_burst.testing import BACKEND_CONTRACT_CHECKS
+from dop_burst_rwx import backend as rwx_backend
 from dop_burst_rwx.backend import RwxBurstBackend
 from dop_burst_rwx.billing import read_rwx_billing
 from dop_burst_rwx.sizing import (
@@ -463,3 +472,103 @@ def test_rwx_without_artifacts_gives_no_verdict(
         quiet=True,
     )
     assert code == REMOTE_FAILED_EXIT
+
+
+def _finish(backend: RwxBurstBackend, handle: BurstHandle, cfg: dict[str, Any]) -> BurstPoll:
+    cursor: dict[str, int] = {}
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        poll = backend.poll(handle, cursor, cfg)
+        cursor = dict(poll.cursor)
+        if poll.done:
+            return poll
+        time.sleep(0.1)
+    raise AssertionError("the run never ends")
+
+
+@pytest.mark.parametrize(
+    "script",
+    ["echo started; sleep 60", "trap '' TERM; echo started; while :; do sleep 0.2; done"],
+)
+def test_a_command_over_its_limit_ends_with_124_and_its_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    rwx_bin, state_dir = create_fake_rwx(tmp_path)
+    monkeypatch.setenv("FAKE_RWX_STATE_DIR", str(state_dir))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    backend = RwxBurstBackend()
+    cfg = {"rwx_bin": str(rwx_bin), "cwd": str(repo)}
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="r-timeout",
+            title="t",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(cmd=["bash", "-c", script], timeout_seconds=1)],
+            target_config=cfg,
+        )
+    )
+
+    poll = _finish(backend, handle, cfg)
+    backend.fetch_artifacts(handle, tmp_path / "art", cfg)
+
+    assert poll.tasks["run"].exit_code == 124
+    assert json.loads((tmp_path / "art" / "run.json").read_text())["exit_code"] == 124
+    assert "started" in (tmp_path / "art" / "log.txt").read_text()
+    # The task outlives the command limit by what setup and upload need.
+    inits = json.loads((state_dir / handle.execution_id / "inits.json").read_text())
+    assert inits["run-timeout"] == "11m"
+
+
+def test_a_custom_definition_over_its_limit_ends_with_124(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rwx_bin, state_dir = create_fake_rwx(tmp_path)
+    monkeypatch.setenv("FAKE_RWX_STATE_DIR", str(state_dir))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    probe = tmp_path / "probe.yml"
+    probe.write_text("tasks:\n  - key: probe\n    run: sleep 60\n", encoding="utf-8")
+    backend = RwxBurstBackend()
+    cfg = {"rwx_bin": str(rwx_bin), "cwd": str(repo), "custom_definition": str(probe)}
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="r-custom",
+            title="t",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(cmd=["rwx"], timeout_seconds=1)],
+            target_config=cfg,
+        )
+    )
+
+    assert _finish(backend, handle, cfg).tasks["probe"].exit_code == 124
+
+
+@pytest.mark.parametrize(
+    ("body", "told"),
+    [
+        ("echo 'login expired' >&2; exit 1", "login expired"),
+        ("echo '{\"error\": \"run not found\"}'; exit 1", "exit 1"),
+        ("sleep 30", "timed out"),
+    ],
+)
+def test_unreadable_results_are_reported_as_such(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, told: str
+) -> None:
+    monkeypatch.setattr(rwx_backend, "QUERY_TIMEOUT_SECONDS", 0.5)
+    rwx_bin = tmp_path / "broken-rwx"
+    rwx_bin.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    rwx_bin.chmod(0o755)
+    handle = BurstHandle(
+        run_id="r",
+        backend="rwx",
+        target="rwx",
+        execution_id="01gone",
+        started_at=time.time(),
+        estimated_cost_usd=0.0,
+    )
+
+    poll = RwxBurstBackend().poll(handle, {}, {"rwx_bin": str(rwx_bin)})
+
+    assert not poll.done
+    assert told in str(poll.poll_error)

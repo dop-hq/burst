@@ -43,11 +43,13 @@ from dop_burst.progress import PROGRESS_PREFIX, ProgressFilter, strip_progress_l
 from dop_burst.protocols import (
     CANCELLED_EXIT,
     REMOTE_FAILED_EXIT,
+    RUN_RESERVE_SECONDS,
     SLOT_WAIT_EXIT,
     WATCHDOG_GRACE_SECONDS,
     BurstBackend,
     BurstHandle,
     BurstJobRequest,
+    BurstPoll,
     ExternalCostReading,
     TaskSpec,
 )
@@ -83,6 +85,8 @@ from dop_burst.wrapper import parse_exit_line
 # The run a command was started by, and the call all runs of one group belong to
 RUN_ID_ENV = "DOP_BURST_RUN_ID"
 GROUP_ENV = "DOP_BURST_GROUP"
+# Polls in a row that may fail to read the provider before the run is given up
+MAX_UNREADABLE_POLLS = 10
 DEFAULT_EXPECTED_SECONDS = 300.0
 RESUME_MAX_AGE_SECONDS = 3600.0
 PUSH_WAIT_SECONDS = 10.0
@@ -578,6 +582,36 @@ def push_waiting_run(
     return False, f"run '{run.run_id}' did not respond within {wait_seconds:.0f}s"
 
 
+def _write_std(name: Literal["stdout", "stderr"], text: str) -> None:
+    """Echo `text`; once the reader of the stream is gone, discard what follows.
+
+    A broken pipe must neither stop the draining of a command's output nor the
+    polling of a remote run.
+    """
+    stream = getattr(sys, name)
+    try:
+        stream.write(text)
+        stream.flush()
+    except (OSError, ValueError):
+        try:
+            # Later writes and the flush at interpreter exit succeed into the void.
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, stream.fileno())
+            os.close(devnull)
+        except (OSError, ValueError):
+            pass
+
+
+def _guarded(write: Callable[[str], None]) -> Callable[[str], None]:
+    def _write(text: str) -> None:
+        try:
+            write(text)
+        except (OSError, ValueError):
+            pass
+
+    return _write
+
+
 def _run_local_with_cancel(
     cmd: list[str],
     *,
@@ -627,8 +661,7 @@ def _run_local_with_cancel(
                 lf.write(text)
                 lf.flush()
                 if not quiet:
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
+                    _write_std("stdout", text)
 
     pump_thread = threading.Thread(target=_pump, daemon=True)
     pump_thread.start()
@@ -701,14 +734,8 @@ def execute_burst(
     if extra_env:
         e = {**e, **extra_env}
     cache = cache_dir if cache_dir is not None else burst_cache_dir(e)
-    def _default_err(s: str) -> None:
-        sys.stderr.write(s)
-
-    def _default_out(s: str) -> None:
-        sys.stdout.write(s)
-
-    err: Callable[[str], None] = write_err if write_err is not None else _default_err
-    out: Callable[[str], None] = write_out if write_out is not None else _default_out
+    err = _guarded(write_err or partial(_write_std, "stderr"))
+    out = _guarded(write_out or partial(_write_std, "stdout"))
 
     try:
         repo_root = git_toplevel(cwd)
@@ -1186,6 +1213,11 @@ def execute_burst(
         open_lines: dict[str, str] = {}
         last_poll = None
         started_wall = time.monotonic()
+        task_timeout = max(t.timeout_seconds for t in all_tasks)
+        unreadable_polls = 0
+        last_poll_error = ""
+        # Why the core gave up on the run; then there is no verdict, whatever it left behind
+        abandoned = ""
 
         def _charge(seconds: float, exit_code: int, measured: float | None = None) -> float:
             cost = (
@@ -1242,9 +1274,19 @@ def execute_burst(
                 )
                 return CANCELLED_EXIT, decision
 
-            poll = backend.poll(handle, cursor, target_cfg)
+            try:
+                poll = backend.poll(handle, cursor, target_cfg)
+            except Exception as exc:
+                poll = BurstPoll(
+                    done=False, poll_error=f"{type(exc).__name__}: {exc}", cursor=cursor
+                )
             last_poll = poll
             cursor = dict(poll.cursor)
+            if poll.poll_error:
+                unreadable_polls += 1
+                last_poll_error = poll.poll_error
+            else:
+                unreadable_polls = 0
 
             for tkey, chunk in poll.log_chunks.items():
                 if not chunk:
@@ -1300,9 +1342,29 @@ def execute_burst(
                 except Exception:
                     pass
                 break
+
+            limit = task_timeout + float(handle.meta.get("reserve_seconds", RUN_RESERVE_SECONDS))
+            if unreadable_polls >= MAX_UNREADABLE_POLLS:
+                abandoned = (
+                    f"{unreadable_polls} polls in a row could not read the run: {last_poll_error}"
+                )
+            elif time.time() - handle.started_at >= limit:
+                abandoned = f"no result within {limit:.0f}s (task timeout plus reserve)"
+                if last_poll_error:
+                    abandoned += f"; last backend error: {last_poll_error}"
+            if abandoned:
+                err(f"burst: giving up on {handle.execution_id}: {abandoned}\n")
+                try:
+                    backend.cancel(handle, target_cfg)
+                except Exception as exc:
+                    err(f"burst: warning: failed to cancel: {exc}\n")
+                break
             time.sleep(effective_poll_s)
 
         wall_seconds = round(time.monotonic() - started_wall, 3)
+        if abandoned:
+            # A re-attached run was billed from its start, not from this call's.
+            wall_seconds = round(max(0.0, time.time() - handle.started_at), 3)
 
         try:
             backend.fetch_artifacts(handle, art_dir, target_cfg)
@@ -1374,7 +1436,10 @@ def execute_burst(
             facts["command_seconds"] = max(command_seconds)
 
         infra_error = ""
-        if last_poll is not None and last_poll.failed_infrastructure:
+        if abandoned:
+            infra_error = abandoned
+            final_code = REMOTE_FAILED_EXIT
+        elif last_poll is not None and last_poll.failed_infrastructure:
             infra_error = last_poll.infra_error or "infrastructure failure without a reason"
             if last_poll.infra_error:
                 err(f"burst: infrastructure error: {last_poll.infra_error}\n")
@@ -1400,15 +1465,16 @@ def execute_burst(
 
         measured = last_poll.measured_cost_usd if last_poll is not None else None
         cost_usd = _charge(wall_seconds, final_code, measured)
-        record_wall_seconds(
-            cache,
-            repo_id,
-            cmd,
-            "remote",
-            wall_seconds,
-            label=run_label,
-            files_count=files_count,
-        )
+        if not abandoned:
+            record_wall_seconds(
+                cache,
+                repo_id,
+                cmd,
+                "remote",
+                wall_seconds,
+                label=run_label,
+                files_count=files_count,
+            )
         if record_path is not None:
             _save_remote_record(
                 cache,

@@ -15,6 +15,10 @@ REMOTE_FAILED_EXIT = 78
 CANCELLED_EXIT = 79
 TIMEOUT_EXIT = 124
 WATCHDOG_GRACE_SECONDS = 30.0
+# What a run needs beside its command: unpacking, `prepare_cmd`, cleanup and artifact upload
+SETUP_RESERVE_SECONDS = 600
+# How long past the task timeout the core waits for a remote run before it gives up
+RUN_RESERVE_SECONDS = 1800
 
 
 class TaskSpec(BaseModel):
@@ -61,7 +65,11 @@ class BurstJobRequest(BaseModel):
 
 
 class BurstHandle(BaseModel):
-    """Opaque handle to a started remote execution, persisted in remote.json for resume."""
+    """Opaque handle to a started remote execution, persisted in remote.json for resume.
+
+    `meta["reserve_seconds"]` replaces `RUN_RESERVE_SECONDS` for an execution that may
+    rightly outlast it, such as one the provider retries.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -90,13 +98,18 @@ class TaskOutcome(BaseModel):
 
 
 class BurstPoll(BaseModel):
-    """Result of one poll tick against a running BurstHandle."""
+    """Result of one poll tick against a running BurstHandle.
+
+    `poll_error` says that the provider could not be read, so the poll tells nothing
+    about the run; raising from `BurstBackend.poll` means the same.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     done: bool
     failed_infrastructure: bool = False
     infra_error: str | None = None
+    poll_error: str | None = None
     tasks: dict[str, TaskOutcome] = Field(default_factory=dict)
     log_chunks: dict[str, str] = Field(default_factory=dict)
     cursor: dict[str, int] = Field(default_factory=dict)

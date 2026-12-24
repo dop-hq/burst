@@ -14,6 +14,7 @@ from typing import Any
 
 from dop_burst.plugin import (
     CONTRACT_VERSION,
+    SETUP_RESERVE_SECONDS,
     BurstHandle,
     BurstJobRequest,
     BurstPoll,
@@ -201,6 +202,8 @@ class GcpBurstBackend:
             req.target_config.get("service_account") or runner_service_account_email(project)
         )
         job_id = _job_id_for(cpus, memory_gib, tag)
+        # The platform counts from before the download, the runner from the command's start.
+        platform_timeout = timeout_seconds + SETUP_RESERVE_SECONDS
         self._run.ensure_job(
             project=project,
             region=region,
@@ -209,14 +212,14 @@ class GcpBurstBackend:
             cpus=cpus,
             memory_gib=memory_gib,
             service_account=sa_email,
-            default_timeout_seconds=timeout_seconds,
+            default_timeout_seconds=platform_timeout,
         )
         execution_id, console_url = self._run.run_job(
             project=project,
             region=region,
             job_id=job_id,
             task_count=len(req.tasks),
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=platform_timeout,
             env_vars={"DOP_BURST_BUCKET": bucket, "DOP_BURST_RUN_ID": req.run_id},
         )
         return execution_id, console_url, {"job_id": job_id}

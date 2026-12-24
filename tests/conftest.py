@@ -29,5 +29,3 @@ def _isolated_cache_dir(
     """Isolate ~/.cache/dop/burst per test so tests never read or pollute host spend ledgers."""
     cache: Path = tmp_path_factory.mktemp("dop-burst-cache")
     monkeypatch.setenv("DOP_BURST_CACHE_DIR", str(cache))
-    monkeypatch.delenv("DOP_BURST_RUN_ID", raising=False)
-    monkeypatch.delenv("DOP_BURST_GROUP", raising=False)

@@ -5,18 +5,26 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import sys
 import tarfile
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from dop_burst.bundle import create_workspace_bundle
-from dop_burst.plugin import BurstJobRequest, TaskSpec
+from dop_burst.plugin import (
+    RUN_RESERVE_SECONDS,
+    SETUP_RESERVE_SECONDS,
+    BurstJobRequest,
+    TaskSpec,
+    build_wrapper_script,
+)
 from dop_burst_gcp.backend import GcpBurstBackend
 from dop_burst_gcp.batch import execution_from_job, preempted_tasks
 from dop_burst_gcp.cloud_run import CloudRunClient
-from dop_burst_gcp.image import _copy_image_includes
+from dop_burst_gcp.image import CONTAINER_ENTRY_PY, _copy_image_includes
 from dop_burst_gcp.pricing import cost_for
 from dop_burst_gcp.spot import GcpSpotBurstBackend
 
@@ -406,3 +414,71 @@ def test_only_the_task_whose_last_exit_is_the_preemption_is_lost() -> None:
     done = {"status": {"state": "SUCCEEDED", "runDuration": "12.5s"}}
     assert execution_from_job(done)["billedSeconds"] == 12.5
     assert "completionTime" not in execution_from_job({"status": {"state": "RUNNING"}})
+
+
+def test_a_command_over_its_limit_ends_with_124_and_its_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The platform allows longer than the command, so the runner reports the limit itself."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    gcs = FakeGcs()
+    cloud_run = FakeCloudRun()
+    backend = GcpBurstBackend(gcs=gcs, cloud_run=cloud_run)  # type: ignore[arg-type]
+    cfg = {"project": "p", "bucket": "b"}
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="r-timeout",
+            title="t",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(cmd=["bash", "-c", "echo started; sleep 60"], timeout_seconds=1)],
+            target_config=cfg,
+        )
+    )
+    assert cloud_run.ensured_jobs[0]["default_timeout_seconds"] == 1 + SETUP_RESERVE_SECONDS
+    assert cloud_run.runs[0]["timeout_seconds"] == 1 + SETUP_RESERVE_SECONDS
+
+    wrapper_lib = types.ModuleType("wrapper_lib")
+    exec(build_wrapper_script(), wrapper_lib.__dict__)
+    monkeypatch.setitem(sys.modules, "wrapper_lib", wrapper_lib)
+    entry = types.ModuleType("container_entry")
+    exec(CONTAINER_ENTRY_PY.replace("/tmp/dop-burst", str(tmp_path / "vm")), entry.__dict__)
+
+    def _download(_tokens: Any, bucket: str, key: str, dest: Path) -> None:
+        raw = gcs.download_bytes(bucket, key)
+        assert raw is not None
+        dest.write_bytes(raw)
+
+    entry.__dict__["gcs_download"] = _download
+    entry.__dict__["gcs_upload_bytes"] = (
+        lambda _tokens, bucket, key, data, content_type="": gcs.upload_bytes(bucket, key, data)
+    )
+    monkeypatch.setenv("DOP_BURST_BUCKET", "b")
+    monkeypatch.setenv("DOP_BURST_RUN_ID", "r-timeout")
+    assert entry.__dict__["main"]() == 124
+
+    cloud_run.completed = True
+    poll = backend.poll(handle, {}, cfg)
+    backend.fetch_artifacts(handle, tmp_path / "art", cfg)
+
+    assert poll.tasks["run"].exit_code == 124
+    assert not poll.failed_infrastructure
+    assert json.loads((tmp_path / "art" / "run.json").read_text())["exit_code"] == 124
+    assert "started" in (tmp_path / "art" / "log.txt").read_text()
+
+
+def test_a_retried_spot_task_gets_a_longer_reserve(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    backend = GcpSpotBurstBackend(gcs=FakeGcs(), batch=FakeBatch())  # type: ignore[arg-type]
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="r",
+            title="t",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(cmd=["pytest"], timeout_seconds=1800)],
+            target_config={"project": "p", "bucket": "b"},
+        )
+    )
+    # one retry of the whole attempt, and the wait for a VM
+    assert handle.meta["reserve_seconds"] == RUN_RESERVE_SECONDS + 1800 + 600 + 600
