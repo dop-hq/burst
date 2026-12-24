@@ -54,6 +54,9 @@ class GcpSpotBurstBackend(GcpBurstBackend):
         super().__init__(token_provider=token_provider, gcs=gcs)
         self._run = batch or BatchClient(self._tokens)
 
+    def _platform_reasons(self, execution: Mapping[str, Any]) -> list[str]:
+        return []  # a Batch job carries no execution conditions
+
     def poll(
         self,
         handle: BurstHandle,

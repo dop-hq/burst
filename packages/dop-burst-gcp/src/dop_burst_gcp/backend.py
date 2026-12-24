@@ -66,6 +66,26 @@ def _job_id_for(cpus: int, memory_gib: int, tag: str) -> str:
     return f"dop-burst-{safe_tag}-{cpus}c-{memory_gib}g"
 
 
+def _missing_results(task_keys: Sequence[str]) -> str:
+    names = ", ".join(f"result-{key}.json" for key in task_keys)
+    return f"missing {names} after execution completed"
+
+
+def _condition_messages(execution: Mapping[str, Any]) -> list[str]:
+    """What the failed conditions say, or the `Completed` one when none failed."""
+    conditions = execution.get("conditions") or []
+    told = [c for c in conditions if c.get("state") == "CONDITION_FAILED"] or [
+        c for c in conditions if c.get("type") == "Completed"
+    ]
+    messages = (
+        " ".join(
+            str(c.get("message") or c.get("executionReason") or c.get("reason") or "").split()
+        )
+        for c in told
+    )
+    return list(dict.fromkeys(m for m in messages if m))
+
+
 class GcpBurstBackend:
     """BurstBackend executing tasks on Google Cloud Run Jobs (Gen2 MicroVMs)."""
 
@@ -229,6 +249,14 @@ class GcpBurstBackend:
     ) -> float:
         return cost_for(cpus, memory_gib, seconds)
 
+    def _platform_reasons(self, execution: Mapping[str, Any]) -> list[str]:
+        """Why the platform ended the execution, as far as it tells."""
+        reasons = [f"{self.compute}: {m}" for m in _condition_messages(execution)]
+        line = self._run.final_system_log(execution)
+        if line:
+            reasons.append(f"last system log: {' '.join(line.split())}")
+        return reasons
+
     def poll(
         self,
         handle: BurstHandle,
@@ -262,14 +290,26 @@ class GcpBurstBackend:
 
         if completed:
             preempted = execution.get("preemptedTasks") or []
+            results: dict[str, bytes] = {}
+            lost: list[str] = []
+            missing: list[str] = []
             for index, tkey in enumerate(task_keys):
-                lost = "the Spot VM was preempted" if index in preempted else ""
                 # a result a preempted runner wrote is no verdict of the command
-                raw_res = None if lost else self._gcs.download_bytes(
+                if index in preempted:
+                    lost.append(tkey)
+                    continue
+                raw_res = self._gcs.download_bytes(
                     bucket, f"runs/{handle.run_id}/artifacts/result-{tkey}.json"
                 )
-                if raw_res is not None:
-                    data = json.loads(raw_res.decode("utf-8"))
+                if raw_res is None:
+                    missing.append(tkey)
+                else:
+                    results[tkey] = raw_res
+            platform = self._platform_reasons(execution) if missing else []
+            preemption = ["the Spot VM was preempted"] if lost else []
+            for tkey in task_keys:
+                if tkey in results:
+                    data = json.loads(results[tkey].decode("utf-8"))
                     dur = float(data.get("duration_seconds", 1.0))
                     tasks_out[tkey] = TaskOutcome(
                         key=tkey,
@@ -281,9 +321,12 @@ class GcpBurstBackend:
                         error=str(data["error"]) if data.get("error") else None,
                     )
                 else:
-                    failed_infra = True
-                    infra_error = lost or f"missing result-{tkey}.json after execution completed"
-                    tasks_out[tkey] = TaskOutcome(key=tkey, done=True, error=infra_error)
+                    why = preemption if tkey in lost else [_missing_results([tkey]), *platform]
+                    tasks_out[tkey] = TaskOutcome(key=tkey, done=True, error="; ".join(why))
+            if lost or missing:
+                failed_infra = True
+                unexplained = [_missing_results(missing), *platform] if missing else []
+                infra_error = "; ".join(preemption + unexplained)
             billed = execution.get("billedSeconds")
             seconds = (
                 float(billed)

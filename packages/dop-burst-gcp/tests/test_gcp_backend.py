@@ -60,6 +60,11 @@ class FakeCloudRun:
         self.runs: list[dict[str, Any]] = []
         self.cancelled: list[str] = []
         self.completed: bool = False
+        self.conditions: list[dict[str, Any]] = []
+        self.system_log: str | None = None
+
+    def final_system_log(self, execution: dict[str, Any]) -> str | None:
+        return self.system_log
 
     def ensure_job(self, **kwargs: Any) -> dict[str, Any]:
         self.ensured_jobs.append(kwargs)
@@ -79,6 +84,7 @@ class FakeCloudRun:
                 "name": execution_name,
                 "startTime": "2026-12-15T13:58:30.250000Z",
                 "completionTime": "2026-12-15T14:00:00.250000Z",
+                "conditions": self.conditions,
             }
             if self.completed
             else {"name": execution_name}
@@ -482,3 +488,131 @@ def test_a_retried_spot_task_gets_a_longer_reserve(tmp_path: Path) -> None:
     )
     # one retry of the whole attempt, and the wait for a VM
     assert handle.meta["reserve_seconds"] == RUN_RESERVE_SECONDS + 1800 + 600 + 600
+
+
+def _completed_without_results(
+    tmp_path: Path, cloud_run: FakeCloudRun, gcs: FakeGcs, keys: list[str]
+) -> tuple[GcpBurstBackend, Any]:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    backend = GcpBurstBackend(gcs=gcs, cloud_run=cloud_run)  # type: ignore[arg-type]
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="r-lost",
+            title="t",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(key=key, cmd=["pytest"]) for key in keys],
+            target_config={"project": "p", "bucket": "b"},
+        )
+    )
+    cloud_run.completed = True
+    return backend, handle
+
+
+def test_every_task_without_a_result_is_named(tmp_path: Path) -> None:
+    gcs = FakeGcs()
+    backend, handle = _completed_without_results(
+        tmp_path, FakeCloudRun(), gcs, ["run", "e2e", "lint"]
+    )
+    gcs.upload_bytes("b", "runs/r-lost/artifacts/result-e2e.json", b'{"exit_code": 0}')
+
+    poll = backend.poll(handle, {}, {"project": "p"})
+
+    assert poll.failed_infrastructure
+    assert poll.infra_error == (
+        "missing result-run.json, result-lint.json after execution completed"
+    )
+    assert poll.tasks["run"].error == "missing result-run.json after execution completed"
+    assert poll.tasks["lint"].error == "missing result-lint.json after execution completed"
+    assert poll.tasks["e2e"].exit_code == 0
+
+
+def test_a_platform_shutdown_keeps_the_condition_and_the_last_system_line(
+    tmp_path: Path,
+) -> None:
+    cloud_run = FakeCloudRun()
+    cloud_run.conditions = [
+        {"type": "ResourcesAvailable", "state": "CONDITION_SUCCEEDED", "message": "Provisioned."},
+        {
+            "type": "Completed",
+            "state": "CONDITION_FAILED",
+            "message": "Task run-0 failed with message:\nThe container was terminated.",
+        },
+    ]
+    cloud_run.system_log = "Billing disabled. Shutting down instance."
+    backend, handle = _completed_without_results(tmp_path, cloud_run, FakeGcs(), ["run", "e2e"])
+
+    poll = backend.poll(handle, {}, {"project": "p"})
+
+    assert poll.failed_infrastructure
+    assert poll.infra_error == (
+        "missing result-run.json, result-e2e.json after execution completed; "
+        "Cloud Run: Task run-0 failed with message: The container was terminated.; "
+        "last system log: Billing disabled. Shutting down instance."
+    )
+    assert "Billing disabled" in str(poll.tasks["e2e"].error)
+
+
+@pytest.mark.parametrize(
+    ("condition", "told"),
+    [
+        ({"state": "CONDITION_SUCCEEDED", "message": "Done."}, "Cloud Run: Done."),
+        ({"state": "CONDITION_FAILED", "executionReason": "CANCELLED"}, "Cloud Run: CANCELLED"),
+    ],
+)
+def test_the_completed_condition_is_told_without_a_system_line(
+    tmp_path: Path, condition: dict[str, str], told: str
+) -> None:
+    cloud_run = FakeCloudRun()
+    cloud_run.conditions = [{"type": "Completed", **condition}]
+    backend, handle = _completed_without_results(tmp_path, cloud_run, FakeGcs(), ["run"])
+
+    poll = backend.poll(handle, {}, {"project": "p"})
+
+    assert poll.infra_error == f"missing result-run.json after execution completed; {told}"
+
+
+_EXECUTION = {
+    "name": "projects/p/locations/r/jobs/j/executions/j-abc",
+    "createTime": "2026-12-15T13:58:00Z",
+}
+
+
+def test_the_last_system_line_of_the_execution_is_read_from_cloud_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bodies: list[dict[str, Any]] = []
+    pages: list[dict[str, Any]] = [
+        {"nextPageToken": "more"},
+        {"entries": [{"textPayload": "Billing disabled. Shutting down instance."}]},
+    ]
+
+    def respond(method: str, url: str, body: Any = None) -> dict[str, Any]:
+        assert (method, url) == ("POST", "https://logging.googleapis.com/v2/entries:list")
+        bodies.append(body)
+        return pages[len(bodies) - 1]
+
+    client = CloudRunClient(None)  # type: ignore[arg-type]
+    monkeypatch.setattr(client, "_request_json", respond)
+
+    assert client.final_system_log(_EXECUTION) == "Billing disabled. Shutting down instance."
+    assert bodies[0]["resourceNames"] == ["projects/p"]
+    assert bodies[0]["orderBy"] == "timestamp desc"
+    assert bodies[1]["pageToken"] == "more"
+    query = bodies[0]["filter"]
+    assert 'resource.labels.job_name="j"' in query
+    assert 'labels."run.googleapis.com/execution_name"="j-abc"' in query
+    assert 'logName="projects/p/logs/run.googleapis.com%2Fvarlog%2Fsystem"' in query
+    assert 'timestamp>="2026-12-15T13:58:00Z"' in query
+
+
+def test_an_unreadable_log_leaves_the_reason_without_a_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(method: str, url: str, body: Any = None) -> dict[str, Any]:
+        raise RuntimeError("failed (403): PERMISSION_DENIED")
+
+    client = CloudRunClient(None)  # type: ignore[arg-type]
+    monkeypatch.setattr(client, "_request_json", refuse)
+
+    assert client.final_system_log(_EXECUTION) is None

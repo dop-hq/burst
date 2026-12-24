@@ -18,6 +18,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Fixed
 
+- A `gcp` run whose execution ends without task results names every missing `result-<key>.json`, the Cloud Run condition message and the last system log line, instead of only the last missing file.
 - A remote run without `--definition` whose `tree.txt` is missing or empty exits `78` instead of passing unchecked, and the tree of every task is checked.
 - Files an earlier run left in `--artifacts-out` no longer reach the verdict, and the same call with the same `--artifacts-out` no longer exits `78`.
 - `--definition` with several green tasks exits `0`, the watchdog works for several tasks on RWX, and an exit line split across two polls or printed after output without a final newline is found.

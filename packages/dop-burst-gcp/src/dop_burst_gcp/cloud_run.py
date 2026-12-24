@@ -6,11 +6,15 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
 from dop_burst_gcp.auth import TokenProvider
 
 RUN_API_BASE = "https://run.googleapis.com/v2"
+LOG_ENTRIES_URL = "https://logging.googleapis.com/v2/entries:list"
+# Cloud Logging may answer with an empty page and a token to search on
+_LOG_PAGES = 3
 
 
 class CloudRunClient:
@@ -208,6 +212,41 @@ class CloudRunClient:
 
     def get_execution(self, execution_name: str) -> dict[str, Any]:
         return self._request_json("GET", f"{RUN_API_BASE}/{execution_name}")
+
+    def final_system_log(self, execution: Mapping[str, Any]) -> str | None:
+        """The newest platform line Cloud Logging holds for `execution`, if readable."""
+        parts = str(execution.get("name", "")).split("/")
+        if len(parts) != 8:
+            return None
+        _, project, _, region, _, job_id, _, short_name = parts
+        query = [
+            'resource.type="cloud_run_job"',
+            f'resource.labels.location="{region}"',
+            f'resource.labels.job_name="{job_id}"',
+            f'labels."run.googleapis.com/execution_name"="{short_name}"',
+            f'logName="projects/{project}/logs/run.googleapis.com%2Fvarlog%2Fsystem"',
+        ]
+        if execution.get("createTime"):
+            query.append(f'timestamp>="{execution["createTime"]}"')
+        body: dict[str, Any] = {
+            "resourceNames": [f"projects/{project}"],
+            "filter": " AND ".join(query),
+            "orderBy": "timestamp desc",
+            "pageSize": 1,
+        }
+        try:
+            for _page in range(_LOG_PAGES):
+                found = self._request_json("POST", LOG_ENTRIES_URL, body)
+                for entry in found.get("entries") or []:
+                    payload = entry.get("jsonPayload") or {}
+                    line = entry.get("textPayload") or payload.get("message")
+                    return str(line) if line else None
+                if not found.get("nextPageToken"):
+                    break
+                body = {**body, "pageToken": found["nextPageToken"]}
+        except (RuntimeError, OSError, ValueError):
+            return None  # the line only explains a failure the poll reports anyway
+        return None
 
     def cancel_execution(self, execution_name: str) -> dict[str, Any]:
         return self._request_json("POST", f"{RUN_API_BASE}/{execution_name}:cancel", {})

@@ -8,6 +8,8 @@
 A task that asks for more than 8 vCPUs fails before anything is uploaded.
 
 - **Time limit:** the runner ends the command at the task timeout (exit `124`); the Cloud Run task timeout is 10 minutes longer so that setup and upload fit.
+- **Lost results:** an execution that completes without a task's `result-<key>.json` exits `78`; the `error` names every such file, what the execution's failed conditions (or else its `Completed` condition) say, and the newest system log line of the execution, such as `Billing disabled. Shutting down instance.`
+- **System log access:** that line comes from Cloud Logging and needs `roles/logging.viewer` (or another role with `logging.logEntries.list`) for the local `gcloud` account; the `error` leaves it out when the log is unreadable or does not hold the line yet.
 - **Direct HTTPS transport:** uses `gcloud auth print-access-token` locally and the GCE Metadata Server inside the container with Python stdlib `urllib.request`, avoiding a 1.2 GB `gcloud` SDK installation inside runner images.
 - **Bootstrap (`--setup`):** idempotently enables required GCP APIs, creates `gs://<project>-dop-burst` with lifecycle rules (`runs/` deleted after 3 days, `cache/` deleted after 30 days), creates Artifact Registry repo `dop-burst` with a keep-5 cleanup policy, creates least-privilege service account `dop-burst-runner@<project>.iam.gserviceaccount.com` (bucket-scoped `roles/storage.objectAdmin` and `roles/logging.logWriter`), and writes `~/.config/dop/policy.yaml` when absent.
 - **Image sync (`--sync-image`):** builds and pushes `europe-west3-docker.pkg.dev/<project>/<repo>/runner:<tag>` via `gcloud builds submit`, accepting `--dockerfile <path>` for project-specific runtimes such as Node and Playwright.
