@@ -97,7 +97,7 @@ from dop_burst.slots import (
     write_cancel_mark,
     write_push_mark,
 )
-from dop_burst.wrapper import in_directory, parse_exit_line
+from dop_burst.wrapper import in_directory, parse_exit_line, spawn_exit_code
 
 # The run a command was started by, and the call all runs of one group belong to
 RUN_ID_ENV = "DOP_BURST_RUN_ID"
@@ -779,14 +779,24 @@ def _run_local_with_cancel(
     cancelled = _cancel_requested()
     returncode = 0
     if not cancelled:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            env={**env, mark: "1"},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env={**env, mark: "1"},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            code = spawn_exit_code(exc, cmd, cwd, env)
+            if code is None:
+                raise
+            msg = f"burst: cannot run {cmd[0]}: {exc.strerror}\n"
+            with log_path.open("a", encoding="utf-8") as lf:
+                lf.write(msg)
+            err(msg)
+            return code
         try:
             pump_thread = threading.Thread(target=_pump, args=(proc,), daemon=True)
             pump_thread.start()
@@ -1054,36 +1064,38 @@ def execute_burst(
         ended_at = time.time()
         waited = max(0.0, (run_started_at or ended_at) - called_at)
         dur = max(0.0, ended_at - (run_started_at or called_at))
-        record_finished_run(
-            cache,
-            FinishedRun(
-                run_id=run_id,
-                pid=os.getpid(),
-                mode=mode,
-                label=run_label,
-                task_id=effective_task_id,
-                branch=branch,
-                cwd=str(cwd),
-                cmd=cmd,
-                started_at=called_at,
-                run_started_at=run_started_at,
-                ended_at=ended_at,
-                waited_seconds=round(waited, 2),
-                duration_seconds=round(dur, 2),
-                workers=workers,
-                target=decision.target_name,
-                backend=decision.backend_name,
-                route_reason=decision.reason,
-                cost_usd=round(cost_usd, 6),
-                exit_code=exit_code,
-                url=url,
-                log_path=str(persistent_log) if persistent_log.is_file() else None,
-                commit_run=commit_run,
-                error=error,
-                group=group,
-                **facts,
-            ),
+        entry = FinishedRun(
+            run_id=run_id,
+            pid=os.getpid(),
+            mode=mode,
+            label=run_label,
+            task_id=effective_task_id,
+            branch=branch,
+            cwd=str(cwd),
+            cmd=cmd,
+            started_at=called_at,
+            run_started_at=run_started_at,
+            ended_at=ended_at,
+            waited_seconds=round(waited, 2),
+            duration_seconds=round(dur, 2),
+            workers=workers,
+            target=decision.target_name,
+            backend=decision.backend_name,
+            route_reason=decision.reason,
+            cost_usd=round(cost_usd, 6),
+            exit_code=exit_code,
+            url=url,
+            log_path=str(persistent_log) if persistent_log.is_file() else None,
+            commit_run=commit_run,
+            error=error,
+            group=group,
+            **facts,
         )
+        # The verdict stands, even when the history cannot take it
+        try:
+            record_finished_run(cache, entry)
+        except OSError as exc:
+            err(f"burst: warning: could not record the run in the history: {exc}\n")
 
     signals.install()
 
@@ -1247,15 +1259,18 @@ def execute_burst(
                 )
                 wall = time.monotonic() - started
                 if rc == 0:
-                    record_wall_seconds(
-                        cache,
-                        history_id,
-                        cmd,
-                        "local",
-                        wall,
-                        label=run_label,
-                        files_count=files_count,
-                    )
+                    try:
+                        record_wall_seconds(
+                            cache,
+                            history_id,
+                            cmd,
+                            "local",
+                            wall,
+                            label=run_label,
+                            files_count=files_count,
+                        )
+                    except OSError as exc:
+                        err(f"burst: warning: could not record the duration: {exc}\n")
                 _record_done(
                     mode="local",
                     exit_code=rc,
@@ -1263,6 +1278,18 @@ def execute_burst(
                     workers=held_units,
                 )
                 return rc, decision
+        except Exception as exc:
+            error = " ".join(f"{type(exc).__name__}: {exc}".split())
+            err(f"burst: local run failed: {error}\n")
+            with suppress(Exception):
+                _record_done(
+                    mode="local",
+                    exit_code=REMOTE_FAILED_EXIT,
+                    run_started_at=None,
+                    workers=0,
+                    error=error,
+                )
+            return REMOTE_FAILED_EXIT, decision
         finally:
             if grant is not None:
                 grant.release()

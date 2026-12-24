@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -71,6 +73,23 @@ def parse_exit_line(line: str, run_id: str) -> int | None:
     """
     m = _EXIT_LINE_RE.match(line.strip())
     return int(m.group(1)) if m and m.group(2) == run_id else None
+
+
+def spawn_exit_code(exc: OSError, cmd: list[str], cwd: Path, env: dict[str, str]) -> int | None:
+    """The exit code a shell gives a command that cannot start: `127` not found, `126` not runnable.
+
+    None means the failure is not the command's, such as a missing working directory.
+    """
+    if not cwd.is_dir():
+        return None
+    # An unreadable entry on `PATH` turns "not found" into a permission error
+    if "/" not in cmd[0] and shutil.which(cmd[0], path=env.get("PATH")) is None:
+        return 127
+    if isinstance(exc, FileNotFoundError | NotADirectoryError):
+        return 127
+    if isinstance(exc, PermissionError) or exc.errno == errno.ENOEXEC:
+        return 126
+    return None
 
 
 def find_marked_pids(mark: str, env_name: str = MARK_ENV) -> list[tuple[int, str]]:
@@ -171,59 +190,69 @@ def run_wrapped_task(
     leftovers: list[str] = []
     try:
         with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(cwd),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-
             open_line = False
-
-            def _pump() -> None:
-                nonlocal open_line
-                assert proc.stdout is not None
-                for raw_line in iter(proc.stdout.readline, b""):
-                    text = raw_line.decode("utf-8", errors="replace")
-                    open_line = not text.endswith("\n")
-                    log_fh.write(text)
-                    log_fh.flush()
-                    if echo_stdout:
-                        sys.stdout.write(text)
-                        sys.stdout.flush()
-
-            pump_thread = threading.Thread(target=_pump, daemon=True)
-            pump_thread.start()
-
             try:
-                exit_code = proc.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                exit_code = TIMEOUT_EXIT
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        proc.kill()
-                    proc.wait(timeout=2.0)
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                code = spawn_exit_code(exc, cmd, cwd, env)
+                if code is None:
+                    raise
+                exit_code = code
+                text = f"burst: cannot run {cmd[0]}: {exc.strerror}\n"
+                log_fh.write(text)
+                if echo_stdout:
+                    sys.stdout.write(text)
+            else:
 
-            # Kill marked orphans BEFORE joining pump_thread so detached children holding
-            # the stdout pipe open cannot hang the pump indefinitely.
-            leftovers = cleanup_marked_processes(mark)
-            pump_thread.join(timeout=3.0)
-            if proc.stdout is not None:
+                def _pump() -> None:
+                    nonlocal open_line
+                    assert proc.stdout is not None
+                    for raw_line in iter(proc.stdout.readline, b""):
+                        text = raw_line.decode("utf-8", errors="replace")
+                        open_line = not text.endswith("\n")
+                        log_fh.write(text)
+                        log_fh.flush()
+                        if echo_stdout:
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
+
+                pump_thread = threading.Thread(target=_pump, daemon=True)
+                pump_thread.start()
+
                 try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+                    exit_code = proc.wait(timeout=timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    exit_code = TIMEOUT_EXIT
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                        proc.wait(timeout=2.0)
+
+                # Kill marked orphans BEFORE joining pump_thread so detached children holding
+                # the stdout pipe open cannot hang the pump indefinitely.
+                leftovers = cleanup_marked_processes(mark)
+                pump_thread.join(timeout=3.0)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
 
             line = format_exit_line(exit_code, leftovers, run_id)
             # The exit line starts on a line of its own, whatever the command printed last.
@@ -277,6 +306,7 @@ def build_wrapper_script() -> str:
 """Standalone dop-burst runner helper (Python 3 stdlib only)."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -351,6 +381,19 @@ def cleanup_marked(mark: str, grace: float = 2.0) -> list[str]:
         except OSError:
             pass
     return names
+
+
+def spawn_exit_code(exc: OSError, cmd: list[str], cwd: Path, env: dict[str, str]) -> int | None:
+    if not cwd.is_dir():
+        return None
+    # An unreadable entry on `PATH` turns "not found" into a permission error
+    if "/" not in cmd[0] and shutil.which(cmd[0], path=env.get("PATH")) is None:
+        return 127
+    if isinstance(exc, FileNotFoundError | NotADirectoryError):
+        return 127
+    if isinstance(exc, PermissionError) or exc.errno == errno.ENOEXEC:
+        return 126
+    return None
 
 
 def group_exists(pgid: int) -> bool:
@@ -509,55 +552,67 @@ def run_task(
 
     try:
         with log_path.open("a", encoding="utf-8", buffering=1) as lf:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(cwd),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-
             open_line = False
-
-            def _pump() -> None:
-                nonlocal open_line
-                assert proc.stdout is not None
-                for raw in iter(proc.stdout.readline, b""):
-                    text = raw.decode("utf-8", errors="replace")
-                    open_line = not text.endswith("\\n")
-                    lf.write(text)
-                    lf.flush()
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
-
-            t_pump = threading.Thread(target=_pump, daemon=True)
-            t_pump.start()
-            deadline = started + timeout_seconds
-            while proc.poll() is None and not cancelled.is_set() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            if cancelled.is_set():
-                end_group(proc)
-                cleanup_marked(mark)
-                t_pump.join(timeout=3.0)
-                # A cancelled command has no verdict, so none is written.
-                raise SystemExit(128 + signal.SIGTERM)
-            if proc.poll() is None:
-                exit_code = TIMEOUT_EXIT
-                end_group(proc)
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                code = spawn_exit_code(exc, cmd, cwd, env)
+                if code is None:
+                    raise
+                exit_code = code
+                text = f"burst: cannot run {cmd[0]}: {exc.strerror}\\n"
+                lf.write(text)
+                sys.stdout.write(text)
             else:
-                exit_code = proc.returncode
-            leftovers = cleanup_marked(mark)
-            # The command is over, so `SIGTERM` may end a wrapper that hangs from here on.
-            if on_main:
-                signal.signal(signal.SIGTERM, previous)
-            t_pump.join(timeout=3.0)
-            if proc.stdout:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+
+                def _pump() -> None:
+                    nonlocal open_line
+                    assert proc.stdout is not None
+                    for raw in iter(proc.stdout.readline, b""):
+                        text = raw.decode("utf-8", errors="replace")
+                        open_line = not text.endswith("\\n")
+                        lf.write(text)
+                        lf.flush()
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+
+                t_pump = threading.Thread(target=_pump, daemon=True)
+                t_pump.start()
+                deadline = started + timeout_seconds
+                while proc.poll() is None and not cancelled.is_set():
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+                if cancelled.is_set():
+                    end_group(proc)
+                    cleanup_marked(mark)
+                    t_pump.join(timeout=3.0)
+                    # A cancelled command has no verdict, so none is written.
+                    raise SystemExit(128 + signal.SIGTERM)
+                if proc.poll() is None:
+                    exit_code = TIMEOUT_EXIT
+                    end_group(proc)
+                else:
+                    exit_code = proc.returncode
+                leftovers = cleanup_marked(mark)
+                # The command is over, so `SIGTERM` may end a wrapper that hangs from here on.
+                if on_main:
+                    signal.signal(signal.SIGTERM, previous)
+                t_pump.join(timeout=3.0)
+                if proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
             line = format_exit_line(exit_code, leftovers, run_id)
             start = "\\n" if open_line else ""
             lf.write(f"{start}{line}\\n")

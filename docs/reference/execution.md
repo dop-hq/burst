@@ -145,7 +145,19 @@ A run that holds no slot (`--ignore-slots`) and a remote run set no `DOP_BURST_W
 |---|---|
 | `0` | command (and every split task) exited `0` and, without `--definition`, verified `tree.txt` |
 | `<n>` | command exited with non-zero status `<n>` (red test or build failure) |
-| `78` | infrastructure, auth, missing-artifact, missing-directory, or `tree.txt` mismatch error (`REMOTE_FAILED_EXIT`) |
+| `76` | no local worker slot came free within `--wait-timeout-min` (`SLOT_WAIT_EXIT`) |
+| `78` | infrastructure, auth, missing-artifact, missing-directory, or `tree.txt` mismatch error, and any other error of `dop-burst` itself (`REMOTE_FAILED_EXIT`) |
 | `79` | cancelled by operator (`SIGINT`, `SIGTERM`, `SIGHUP`, `--cancel`) (`CANCELLED_EXIT`) |
 | `124` | task exceeded its configured timeout (`TIMEOUT_EXIT`) |
-| `2` | invalid CLI arguments, unknown target or route, or a refused `--extra-task`; nothing ran |
+| `2` | invalid CLI arguments, broken policy, unknown target or route, or a refused `--extra-task`; nothing ran |
+| `126` | the command is there but cannot be executed |
+| `127` | the command is not found |
+
+A command that cannot start ends like it does in a shell, on a local run and on the `isolated` backend as on the other routes, and `dop-burst` names it in the output and the log.
+The `gcp` runner image carries the wrapper, so rebuild it with `--sync-image` to get `126` and `127` there.
+
+A broken policy is a `policy.yaml` that cannot be read or parsed, or whose `burst:` section is invalid.
+`dop-burst` says so in one line, `burst: invalid policy <path>: <problem>`.
+Any other error of `dop-burst` itself prints one line that starts with `burst:`, so that a gate never reads it as red tests.
+A local run that fails this way enters the run history with `78`.
+A history or duration entry that cannot be written prints a warning and leaves the command's exit code in place.

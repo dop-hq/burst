@@ -5,8 +5,9 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -83,20 +84,35 @@ def record_cost(cache_dir: Path, entry: CostEntry) -> None:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+# Unreadable lines already named, since a status stream reads the ledger again and again
+_warned: set[tuple[Path, int, bytes]] = set()
+
+
+def _warn_unreadable(path: Path, number: int, raw: bytes) -> None:
+    if (path, number, raw) not in _warned:
+        _warned.add((path, number, raw))
+        with suppress(OSError, ValueError):
+            sys.stderr.write(f"burst: warning: skipping unreadable line {number} of {path}\n")
+
+
 def read_cost_entries(cache_dir: Path) -> list[CostEntry]:
-    """Read all valid entries from `cost.jsonl`."""
+    """Read all valid entries from `cost.jsonl`, naming each unreadable line on `stderr` once."""
     path = ledger_path(cache_dir)
     if not path.is_file():
         return []
     entries: list[CostEntry] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    # Bytes, so that a line that is no UTF-8 spoils only itself
+    for number, raw in enumerate(path.read_bytes().split(b"\n"), start=1):
         raw = raw.strip()
         if not raw:
             continue
         try:
-            entries.append(CostEntry.model_validate_json(raw))
-        except Exception:
+            entry = CostEntry.model_validate_json(raw)
+            datetime.fromisoformat(entry.timestamp)
+        except ValueError:
+            _warn_unreadable(path, number, raw)
             continue
+        entries.append(entry)
     return entries
 
 
@@ -120,10 +136,7 @@ def summarize_costs(
     for entry in read_cost_entries(cache_dir):
         if target is not None and entry.target != target:
             continue
-        try:
-            ts = datetime.fromisoformat(entry.timestamp).astimezone(UTC)
-        except ValueError:
-            continue
+        ts = datetime.fromisoformat(entry.timestamp).astimezone(UTC)
         if ts >= day_start:
             day_total += entry.cost_usd
         if ts >= week_start:

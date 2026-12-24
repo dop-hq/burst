@@ -15,6 +15,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperCommand
 
 from dop_burst import __version__
 from dop_burst.cost import burst_cache_dir, summarize_costs
@@ -22,6 +23,7 @@ from dop_burst.plugins import available_backends, load_backend
 from dop_burst.policy import (
     BurstMode,
     BurstPolicy,
+    PolicyError,
     cycle_next_profile,
     load_burst_policy,
     read_policy_state,
@@ -40,7 +42,7 @@ from dop_burst.protocols import (
     TIMEOUT_EXIT,
     TaskSpec,
 )
-from dop_burst.runner import execute_burst, push_waiting_run, request_cancel
+from dop_burst.runner import USAGE_EXIT, execute_burst, push_waiting_run, request_cancel
 from dop_burst.slots import (
     ActiveRun,
     FinishedRun,
@@ -651,7 +653,10 @@ def _parse_extra_task(spec: str, default_timeout_s: int) -> TaskSpec:
         raise typer.BadParameter(
             f"--extra-task expects 'key:cpus:cmd' (e.g. 'e2e:8:pnpm e2e'), got '{spec}'"
         )
-    parsed_cmd = shlex.split(parts[2])
+    try:
+        parsed_cmd = shlex.split(parts[2])
+    except ValueError as exc:
+        raise typer.BadParameter(f"--extra-task command is unreadable ({exc}): '{spec}'") from None
     if not parsed_cmd:
         raise typer.BadParameter(f"--extra-task command is empty in '{spec}'")
     return TaskSpec(
@@ -674,7 +679,25 @@ def _parse_env_pairs(items: list[str] | None) -> dict[str, str]:
     return out
 
 
+class _BurstCommand(TyperCommand):
+    """Ends a failure of burst itself with a code that no gate reads as red tests."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except PolicyError as exc:
+            sys.stderr.write(f"burst: {exc}\n")
+            raise typer.Exit(USAGE_EXIT) from None
+        except (typer.Exit, typer.Abort, typer.BadParameter, BrokenPipeError):
+            raise
+        except Exception as exc:
+            error = " ".join(f"{type(exc).__name__}: {exc}".split())
+            sys.stderr.write(f"burst: error: {error}\n")
+            raise typer.Exit(REMOTE_FAILED_EXIT) from None
+
+
 @app.command(
+    cls=_BurstCommand,
     context_settings={"allow_interspersed_args": False},
 )
 def burst(

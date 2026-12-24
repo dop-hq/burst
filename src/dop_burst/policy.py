@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 BurstMode = Literal["always", "when-busy", "never"]
 PartPlace = Literal["local", "remote"]
@@ -39,6 +39,10 @@ _VALID_PLACES: tuple[str, ...] = ("local", "remote")
 
 class PolicyStateError(ValueError):
     """`policy-state.json` exists, but its profile and overrides cannot be read."""
+
+
+class PolicyError(ValueError):
+    """`policy.yaml` cannot be read, or its `burst:` section is invalid. The message is one line."""
 
 
 class CostLimits(BaseModel):
@@ -305,27 +309,42 @@ def _apply_env_overrides(policy: BurstPolicy, env: dict[str, str]) -> BurstPolic
     return _apply_limit_overrides(policy, overrides)
 
 
+def _policy_problem(exc: Exception) -> str:
+    """Say in one line what is wrong with a policy, without quoting its content."""
+    if isinstance(exc, ValidationError):
+        return "; ".join(
+            f"{'.'.join(['burst', *map(str, error['loc'])])}: {error['msg']}"
+            for error in exc.errors()
+        )
+    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
+        return f"{exc.problem} (line {exc.problem_mark.line + 1})"
+    return " ".join(str(exc).split())
+
+
 def load_burst_policy(
     explicit: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[BurstPolicy, Path | None]:
-    """Load the `burst:` section from `policy.yaml`, falling back to defaults when absent."""
+    """Load the `burst:` section from `policy.yaml`, falling back to defaults when absent.
+
+    Raises:
+        PolicyError: If the file exists but cannot be read, parsed, or validated.
+    """
     e = env if env is not None else dict(os.environ)
     path = resolve_policy_path(explicit, env=e)
     if path is None or not path.is_file():
         return _apply_env_overrides(default_burst_policy(), e), path
 
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if raw is None:
-        return _apply_env_overrides(default_burst_policy(), e), path
-    if not isinstance(raw, dict):
-        raise ValueError(f"policy file {path} must contain a YAML mapping")
-
-    burst_section = raw.get("burst")
-    if burst_section is None:
-        return _apply_env_overrides(default_burst_policy(), e), path
-
-    parsed = BurstPolicy.model_validate(burst_section)
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if raw is not None and not isinstance(raw, dict):
+            raise ValueError("the file must contain a YAML mapping")
+        burst_section = None if raw is None else raw.get("burst")
+        if burst_section is None:
+            return _apply_env_overrides(default_burst_policy(), e), path
+        parsed = BurstPolicy.model_validate(burst_section)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise PolicyError(f"invalid policy {path}: {_policy_problem(exc)}") from exc
     return _apply_env_overrides(parsed, e), path
 
 

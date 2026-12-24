@@ -88,6 +88,7 @@ Expected ends come from the duration history, so a short run that overruns its e
 ## Three-tier cost brake and ledger
 
 Every remote run that started an execution, with or without a verdict, appends one locked JSON line to `~/.cache/dop/burst/cost.jsonl` with its UTC timestamp, `run_id`, `target`, `backend`, `cost_usd`, `duration_seconds`, `cpus`, `memory_gib`, and `exit_code`.
+A ledger line that cannot be read counts for nothing: `dop-burst` skips it, names its number in a warning on `stderr`, and goes on.
 
 - `day_usd`: spend since `00:00` UTC today.
 - `week_usd`: spend over the rolling 7-day UTC window.

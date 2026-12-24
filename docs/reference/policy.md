@@ -10,6 +10,7 @@
 4. `~/.config/dopflow/policy.yaml`.
 
 When no policy file exists, `dop-burst` runs locally with no default remote targets configured.
+A policy file that cannot be read or parsed, or whose `burst:` section is invalid, exits `2` with [a one-line message](execution.md#exit-codes) before anything runs.
 Configure your targets (for example `project`, `region`, and `bucket` for GCP) in `~/.config/dop/policy.yaml`.
 
 ## Top-level `burst:` keys

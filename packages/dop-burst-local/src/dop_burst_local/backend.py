@@ -97,21 +97,22 @@ class IsolatedDirBackend:
             "            cwd=Path(spec['work_dir']),\n"
             "            extra_env=dict(spec['extra_env']),\n"
             "        )\n"
+            "    meta = wrapper_lib.run_task(\n"
+            "        cmd=spec['cmd'],\n"
+            "        cwd=Path(spec['work_dir']),\n"
+            "        artifacts_dir=Path(spec['artifacts_dir']),\n"
+            "        timeout_seconds=int(spec['timeout_seconds']),\n"
+            "        extra_env=dict(spec['extra_env']),\n"
+            "        tree_hash=tree,\n"
+            "        run_id=spec['run_id'],\n"
+            "    )\n"
             "except Exception as exc:\n"
-            "    # The command never ran, so this is no verdict on it.\n"
+            "    # The runner failed, so this is no verdict on the command.\n"
             "    log = Path(spec['artifacts_dir']) / 'log.txt'\n"
             "    log.parent.mkdir(parents=True, exist_ok=True)\n"
-            "    log.write_text(f'dop-burst isolated error: {exc}\\n', encoding='utf-8')\n"
+            "    with log.open('a', encoding='utf-8') as fh:\n"
+            "        fh.write(f'dop-burst isolated error: {exc}\\n')\n"
             "    sys.exit(78)\n"
-            "meta = wrapper_lib.run_task(\n"
-            "    cmd=spec['cmd'],\n"
-            "    cwd=Path(spec['work_dir']),\n"
-            "    artifacts_dir=Path(spec['artifacts_dir']),\n"
-            "    timeout_seconds=int(spec['timeout_seconds']),\n"
-            "    extra_env=dict(spec['extra_env']),\n"
-            "    tree_hash=tree,\n"
-            "    run_id=spec['run_id'],\n"
-            ")\n"
             "sys.exit(int(meta['exit_code']))\n",
             encoding="utf-8",
         )
@@ -164,10 +165,8 @@ class IsolatedDirBackend:
         duration: float | None = None
 
         if proc is not None:
-            ret = proc.poll()
-            if ret is not None:
-                done = True
-                exit_code = ret
+            # Only `run.json` holds a verdict; how the wrapper itself ended is none.
+            done = proc.poll() is not None
         else:
             pid = int(handle.meta.get("pid", 0))
             if pid > 0:

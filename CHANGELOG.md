@@ -23,6 +23,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - **Breaking:** a spend limit is a finite number; replace `.inf` in `policy.yaml` with an amount.
 - The content key of a remote run covers its directory, the target's backend, `prepare_cmd`, `options`, the files under `.rwx` and the file `options.definition` names, so results cached by an earlier version are not reused.
 - The duration history of a call with `--extra-task` is kept apart from that of the command alone.
+- **Breaking:** a failure of `dop-burst` itself no longer exits `1`: a broken policy exits `2` with a one-line message, any other error exits `78`, a command that is not found exits `127` and one that cannot be executed `126`. A gate that expects `1` from these reads the new codes instead. Rebuild `gcp` and `gcp-spot` runner images with `--sync-image` to get `126` and `127` there.
 - The `orphan_process_cleanup` contract check counts the processes the command left behind and fails when one still runs; its runner shares the test host's filesystem and process table.
 
 ### Fixed
@@ -41,6 +42,8 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - An unreadable `policy-state.json` keeps runs local and says so, instead of dropping its overrides, and `nan` or `inf` is refused as a limit from `--set-override` and the spend variables.
 - A remote run without `--definition` whose `tree.txt` is missing or empty exits `78` instead of passing unchecked, and the tree of every task is checked.
 - Files an earlier run left in `--artifacts-out` no longer reach the verdict, and the same call with the same `--artifacts-out` no longer exits `78`.
+- An unreadable line in `cost.jsonl` is skipped with a warning instead of ending the run.
+- The `isolated` backend exits `78` when its runner fails or is killed, instead of passing that off as the command's verdict.
 - `--definition` with several green tasks exits `0`, the watchdog works for several tasks on RWX, and an exit line split across two polls or printed after output without a final newline is found.
 - A remote run ends with `78` after 10 unreadable polls in a row, or 30 minutes past its task timeout, instead of polling forever.
 - A command that exceeds its limit ends with `124` and keeps its artifacts on Cloud Run and RWX.
