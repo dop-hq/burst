@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from dop_burst.runner import execute_burst
 from dop_burst.slots import read_finished_runs
 from dop_burst.testing import FakeBurstBackend
 from dop_burst.wrapper import format_exit_line, parse_exit_line
+from dop_burst_local.backend import IsolatedDirBackend
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -147,6 +149,54 @@ def test_an_exit_line_split_across_polls_starts_the_watchdog(tmp_path: Path) -> 
 
     assert _run(tmp_path, backend, watchdog_grace_seconds=0.05) == 5
     assert len(backend.cancelled_handles) == 1
+
+
+_NESTING_COMMAND = """
+import subprocess, sys, time
+
+inner = [sys.executable, "-c", "from dop_burst.cli import main; main()"]
+subprocess.run([*inner, "--always", "--target", "box", "--", "true"], check=True)
+time.sleep(1.5)  # many grace periods of the outer watchdog
+print("still working", flush=True)
+sys.exit(7)
+"""
+
+
+def test_a_nested_run_does_not_end_the_run_around_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Recording(IsolatedDirBackend):
+        cancelled = False
+
+        def cancel(self, handle: BurstHandle, target_config: Mapping[str, Any]) -> None:
+            self.cancelled = True
+            super().cancel(handle, target_config)
+
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "burst:\n  targets:\n    box:\n      backend: isolated\n"
+        "      limits:\n        day_usd: 5\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOP_POLICY", str(policy))
+    script = tmp_path / "nesting.py"
+    script.write_text(_NESTING_COMMAND, encoding="utf-8")
+    backend = Recording()
+    out = tmp_path / "out"
+
+    code = _run(
+        tmp_path,
+        backend,
+        cmd=(sys.executable, str(script)),
+        watchdog_grace_seconds=0.2,
+        artifacts_out=out,
+    )
+
+    log = (out / "log.txt").read_text(encoding="utf-8")
+    assert code == 7, log
+    assert not backend.cancelled
+    # The nested run's exit line reached the log, ahead of the rest of the command's output.
+    assert -1 < log.find("burst: exit=0 run=") < log.find("still working")
 
 
 def test_files_of_an_earlier_run_do_not_influence_the_verdict(tmp_path: Path) -> None:
