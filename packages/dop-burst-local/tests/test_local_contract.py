@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import dop_burst_local.backend
 from dop_burst.bundle import create_workspace_bundle
 from dop_burst.policy import BurstPolicy, BurstRoute, TargetPolicy
-from dop_burst.protocols import BurstJobRequest, TaskSpec
+from dop_burst.protocols import BurstHandle, BurstJobRequest, TaskSpec
 from dop_burst.runner import execute_burst
 from dop_burst.testing import BACKEND_CONTRACT_CHECKS
+from dop_burst.testing.backend_contract import check_cancel, check_orphan_process_cleanup
+from dop_burst.wrapper import build_wrapper_script
 from dop_burst_local.backend import IsolatedDirBackend
 
 
@@ -24,6 +31,29 @@ def test_isolated_backend_contract(name: str, check_fn: object, tmp_path: Path) 
     backend = IsolatedDirBackend()
     assert callable(check_fn)
     check_fn(backend, {}, tmp_path)
+
+
+def test_the_orphan_check_fails_a_runner_that_leaves_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = build_wrapper_script()
+    monkeypatch.setattr(
+        dop_burst_local.backend,
+        "build_wrapper_script",
+        lambda: f"{script}\ndef cleanup_marked(mark, grace=2.0):\n    return []\n",
+    )
+
+    with pytest.raises(AssertionError, match="2 of 2 processes .* still running"):
+        check_orphan_process_cleanup(IsolatedDirBackend(), {}, tmp_path)
+
+
+def test_the_cancel_check_fails_a_runner_whose_command_keeps_writing(tmp_path: Path) -> None:
+    class _KillsOnlyTheWrapper(IsolatedDirBackend):
+        def cancel(self, handle: BurstHandle, target_config: Mapping[str, Any]) -> None:
+            os.kill(int(handle.meta["pid"]), signal.SIGKILL)
+
+    with pytest.raises(AssertionError, match="still writes after cancel"):
+        check_cancel(_KillsOnlyTheWrapper(), {}, tmp_path)
 
 
 def test_a_failing_prepare_command_is_no_verdict(tmp_path: Path) -> None:

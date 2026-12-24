@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import signal
 import stat
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -137,34 +139,78 @@ def check_workspace_fidelity(
     assert (art_dir / "tree.txt").read_text(encoding="utf-8").strip() == bundle.expected_tree
 
 
+def _is_running(pid: int) -> bool:
+    try:
+        stat_line = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return stat_line.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def _end_survivors(pids: list[int], *, grace_s: float = 2.0) -> list[int]:
+    """Return the processes still running after `grace_s`, and kill them."""
+    deadline = time.monotonic() + grace_s
+    while any(map(_is_running, pids)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    left = [pid for pid in pids if _is_running(pid)]
+    for pid in left:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    return left
+
+
 def check_orphan_process_cleanup(
     backend: BurstBackend,
     target_config: Mapping[str, Any],
     tmp_path: Path,
 ) -> None:
+    """No process the command leaves behind runs on after the task.
+
+    The command notes the ids of its processes under `tmp_path`, so the runner under test must
+    share the test host's filesystem and process table.
+    """
     repo = tmp_path / "repo-orphan"
     _init_sample_repo(repo)
     bundle = create_workspace_bundle(repo, tmp_path / "b-orphan")
-    # Spawn a detached background child holding stdout open
-    spawn_orphan = (
-        "import subprocess, sys; "
-        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
-        "start_new_session=True); "
-        "print('parent-done')"
+    pid_file = tmp_path / "orphan-pids.txt"
+    # Two detached children: one holds stdout open, the other ignores SIGTERM
+    spawn_orphans = (
+        "import pathlib, subprocess, sys\n"
+        "def orphan(code, **kwargs):\n"
+        "    args = [sys.executable, '-c', code]\n"
+        "    return subprocess.Popen(args, start_new_session=True, **kwargs)\n"
+        "holder = orphan('import time; time.sleep(120)')\n"
+        "deaf = orphan(\n"
+        "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+        "    'print(flush=True); time.sleep(120)',\n"
+        "    stdout=subprocess.PIPE,\n"
+        ")\n"
+        "deaf.stdout.readline()\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(f'{{holder.pid}} {{deaf.pid}}')\n"
+        "print('parent-done')\n"
     )
     req = BurstJobRequest(
         run_id="contract-orphan",
         title="orphan",
         bundle=bundle,
-        tasks=[TaskSpec(cmd=[sys.executable, "-c", spawn_orphan])],
+        tasks=[TaskSpec(cmd=[sys.executable, "-c", spawn_orphans])],
         target_config=dict(target_config),
     )
+    pids: list[int] = []
     t0 = time.monotonic()
-    code, log, _ = _run_to_completion(backend, req, target_config, timeout_s=15.0)
-    elapsed = time.monotonic() - t0
-    assert code == 0
+    try:
+        code, log, _ = _run_to_completion(backend, req, target_config, timeout_s=15.0)
+        elapsed = time.monotonic() - t0
+    finally:
+        # Counted even when the task never ends, which is what a held stdout leads to
+        if pid_file.is_file():
+            pids = [int(pid) for pid in pid_file.read_text(encoding="utf-8").split()]
+        left = _end_survivors(pids)
+        assert not left, f"{len(left)} of {len(pids)} processes of the command are still running"
+    assert code == 0, log
+    assert len(pids) == 2, "the command did not start its processes"
     assert elapsed < 12.0, f"orphan held task open for {elapsed:.1f}s"
-    assert "1 processes left" in log or "processes left" in log
+    assert f"{len(pids)} processes left" in log
 
 
 def check_artifacts_roundtrip(

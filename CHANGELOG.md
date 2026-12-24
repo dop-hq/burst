@@ -21,6 +21,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - **Breaking:** a spend limit is a finite number; replace `.inf` in `policy.yaml` with an amount.
 - The content key of a remote run covers its directory, the target's backend, `prepare_cmd`, `options`, the files under `.rwx` and the file `options.definition` names, so results cached by an earlier version are not reused.
 - The duration history of a call with `--extra-task` is kept apart from that of the command alone.
+- The `orphan_process_cleanup` contract check counts the processes the command left behind and fails when one still runs; its runner shares the test host's filesystem and process table.
 
 ### Fixed
 

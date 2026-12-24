@@ -4,7 +4,8 @@
 
 `cancel` ends the command so that it writes no more, and sends its request at once: the caller of `dop-burst` kills it 10 seconds after its signal.
 The `cancel` check of the contract kit lets a command that ignores `SIGTERM` write to a file and fails when the file grows after `cancel`.
-The check therefore needs a runner that shares the test host's filesystem, such as a local runner or a fake of a cloud one.
+The `orphan_process_cleanup` check lets a command leave two detached processes behind, one that holds `stdout` open and one that ignores `SIGTERM`, and fails when either still runs after the task.
+Both checks therefore need a runner that shares the test host's filesystem, such as a local runner or a fake of a cloud one; `orphan_process_cleanup` also needs its process table.
 
 ## Google Cloud Run Jobs (`gcp`, `dop-burst-gcp`)
 

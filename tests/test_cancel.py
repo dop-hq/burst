@@ -28,9 +28,12 @@ from dop_burst.protocols import (
 )
 from dop_burst.runner import MAX_UNREADABLE_POLLS, execute_burst, request_cancel
 from dop_burst.slots import (
+    ActiveRun,
     acquire_local_slots,
     list_active_runs,
+    read_cancel_mark,
     read_finished_runs,
+    register_active_run,
 )
 from dop_burst.testing import FakeBurstBackend
 
@@ -142,6 +145,63 @@ def test_cancel_ends_the_group_of_a_local_run(tmp_path: Path, how: str) -> None:
         for pid in pids:
             if _alive(pid):
                 os.kill(pid, signal.SIGKILL)
+
+
+def test_a_red_local_command_keeps_its_exit_code(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    burst = _start_local(tmp_path, cache, "raise SystemExit(7)")
+    try:
+        _, stderr = burst.communicate(timeout=10.0)
+    finally:
+        burst.kill()
+
+    assert burst.returncode == 7, stderr
+    [finished] = read_finished_runs(cache)
+    assert finished.exit_code == 7
+
+
+def _note_run(cache: Path, run_id: str, branch: str) -> subprocess.Popen[bytes]:
+    """Note a live run on `branch`, with a sleeping process in the place of its `dop-burst`."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    register_active_run(
+        cache,
+        ActiveRun(
+            run_id=run_id,
+            pid=proc.pid,
+            branch=branch,
+            mode="local",
+            cmd=["true"],
+            cwd=".",
+            started_at=time.time(),
+        ),
+    )
+    return proc
+
+
+def test_cancel_signals_the_process_of_the_run(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    proc = _note_run(cache, "one", "topic")
+    try:
+        assert request_cancel(cache, identifier="one") == ["one"]
+        # the signal is what breaks off a run that waits for its provider
+        assert proc.wait(timeout=5.0) == -signal.SIGTERM
+    finally:
+        proc.kill()
+
+
+def test_cancel_branch_leaves_the_runs_of_other_branches(tmp_path: Path) -> None:
+    cache = tmp_path / "cache"
+    hit = _note_run(cache, "hit", "topic")
+    other = _note_run(cache, "other", "main")
+    try:
+        assert request_cancel(cache, branch="topic") == ["hit"]
+        assert hit.wait(timeout=5.0) == -signal.SIGTERM
+        assert read_cancel_mark(cache, "other") is None
+        with pytest.raises(subprocess.TimeoutExpired):
+            other.wait(timeout=0.5)
+    finally:
+        hit.kill()
+        other.kill()
 
 
 def test_cancel_ends_a_child_that_outlived_the_command(tmp_path: Path) -> None:
