@@ -20,7 +20,7 @@ from dop_burst.protocols import BurstHandle, BurstJobRequest, TaskSpec
 from dop_burst.runner import execute_burst
 from dop_burst.testing import BACKEND_CONTRACT_CHECKS
 from dop_burst.testing.backend_contract import check_cancel, check_orphan_process_cleanup
-from dop_burst.wrapper import build_wrapper_script
+from dop_burst.wrapper import ARTIFACTS_ENV, build_wrapper_script, find_marked_pids
 from dop_burst_local.backend import IsolatedDirBackend
 
 
@@ -48,12 +48,22 @@ def test_the_orphan_check_fails_a_runner_that_leaves_processes(
 
 
 def test_the_cancel_check_fails_a_runner_whose_command_keeps_writing(tmp_path: Path) -> None:
+    left_running: list[int] = []
+
     class _KillsOnlyTheWrapper(IsolatedDirBackend):
         def cancel(self, handle: BurstHandle, target_config: Mapping[str, Any]) -> None:
+            # the wrapper names its artifacts directory to the command only
+            artifacts = str(Path(str(handle.meta["exec_dir"])) / "artifacts")
+            left_running.extend(pid for pid, _ in find_marked_pids(artifacts, ARTIFACTS_ENV))
             os.kill(int(handle.meta["pid"]), signal.SIGKILL)
 
-    with pytest.raises(AssertionError, match="still writes after cancel"):
-        check_cancel(_KillsOnlyTheWrapper(), {}, tmp_path)
+    try:
+        with pytest.raises(AssertionError, match="still writes after cancel"):
+            check_cancel(_KillsOnlyTheWrapper(), {}, tmp_path)
+        assert left_running
+    finally:
+        for pid in left_running:
+            os.kill(pid, signal.SIGKILL)
 
 
 def test_a_failing_prepare_command_is_no_verdict(tmp_path: Path) -> None:
