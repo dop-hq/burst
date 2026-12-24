@@ -36,7 +36,14 @@ flowchart TD
    - `allowed_origins`: when non-empty, `git remote get-url origin` (normalized across SSH and HTTPS) must match an entry before billing or upload runs; a rejection names the origin without its user part.
    - `read_billed_cost`: when a backend implements external billing lookup, any CLI or parse failure rejects that target fail-closed instead of assuming `$0.00`.
    - Cost brake: `spent + in_flight_usd + estimated_cost_usd` must stay within `day_usd`, `week_usd`, and `month_usd`.
+     A target whose backend cannot estimate the run is skipped.
 5. When no target qualifies, `dop-burst` falls back to local execution and prints every rejection reason on the route line.
+
+The cost brake checks a run and registers it as in flight under one lock (`brake.lock` in the cache directory), so of parallel runs that together exceed a limit only those that fit start remotely.
+`read_billed_cost` is read before the lock.
+`--dry-run` registers nothing.
+
+A run that stays local because slots are free, and then finds them taken, decides its route once more: it bursts if a target takes it, and otherwise waits for a slot.
 
 A local run executes the command and every `--extra-task` in the directory it was started in.
 
@@ -86,6 +93,8 @@ Every remote run that started an execution, with or without a verdict, appends o
 - `week_usd`: spend over the rolling 7-day UTC window.
 - `month_usd`: spend since day `1` of the current UTC calendar month.
 - `in_flight_usd`: sum of `estimated_cost_usd` across currently live remote runs for that target.
+
+The estimate covers every task that starts at the size it starts with: on `gcp` and `gcp-spot` the largest `cpus` and `memory_gib` of all tasks, and with `--definition` the tasks of the file.
 
 When a backend supplies an `ExternalCostReading` (`read_billed_cost`), the brake takes `max(local_ledger, external_billed)` per window to absorb provider billing lag.
 A limit set to `0` disables remote execution for that target immediately.

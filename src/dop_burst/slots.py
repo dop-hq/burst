@@ -95,6 +95,10 @@ class SlotWaitTimeout(RuntimeError):
     """Raised when local worker slots do not free before the wait deadline."""
 
 
+class SlotLost(RuntimeError):
+    """Raised when the slots a run saw free are gone and the run now takes another route."""
+
+
 class SlotPushRequested(RuntimeError):
     """Raised when an operator pushes a waiting run to a remote backend."""
 
@@ -172,7 +176,8 @@ def register_active_run(cache_dir: Path, run: ActiveRun) -> Path:
     directory = runs_dir(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{run.run_id}.json"
-    path.write_text(run.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    # A reader must never see half a note: it would drop the run from what is in flight.
+    update_active_run(path, run)
     return path
 
 
@@ -465,6 +470,7 @@ def workers_busy(
     label: str = "",
     expect_s: float | None = None,
     exclude_pid: int | None = None,
+    exclude_run_id: str | None = None,
 ) -> tuple[bool, int]:
     """Return `(busy, free_count)` from held units, waiting reservations, and same-label queue."""
     directory = slots_dir(cache_dir)
@@ -483,7 +489,7 @@ def workers_busy(
         effective_free = max(0, budget - active_held)
     else:
         effective_free = len(free_indices)
-    notes = wait_notes(cache_dir)
+    notes = [n for n in wait_notes(cache_dir) if str(n.get("run_id", "")) != exclude_run_id]
     kept = kept_from(notes, None, now, None, now)
     ends = _held_unit_ends(directory, budget, free_indices)
     open_count = open_units(free=effective_free, kept=kept, ends=ends, expect_s=expect_s, now=now)
@@ -506,8 +512,13 @@ def acquire_local_slots(
     check_cancel: Callable[[], bool] | None = None,
     on_push_request: Callable[[bool], bool] | None = None,
     on_wait_log: Callable[[str], None] | None = None,
+    on_slot_lost: Callable[[], bool] | None = None,
 ) -> SlotGrant:
-    """Acquire local worker slots with large-run reservation, backfill, cancel, and push support."""
+    """Acquire local worker slots with large-run reservation, backfill, cancel, and push support.
+
+    `on_slot_lost` is called once, when the first look at the slots grants none; `True` from it
+    ends the wait with `SlotLost`.
+    """
     directory = slots_dir(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
     wdir = waits_dir(cache_dir)
@@ -555,6 +566,7 @@ def acquire_local_slots(
                     raise SlotPushRequested(force=bool(push.get("force", False)))
 
             _write_note()
+            lost = False
             admit_fd = _try_flock_fd(admit_file)
             if admit_fd is not None:
                 try:
@@ -603,11 +615,18 @@ def acquire_local_slots(
                         if len(taken_idx) == take_n:
                             return SlotGrant(slot_dir=directory, indices=taken_idx, fds=taken_fds)
                         SlotGrant(slot_dir=directory, indices=taken_idx, fds=taken_fds).release()
+                    lost = True
                 finally:
                     try:
                         fcntl.flock(admit_fd, fcntl.LOCK_UN)
                     finally:
                         os.close(admit_fd)
+
+            # Outside the admission lock: deciding a route may take seconds.
+            if lost and on_slot_lost is not None:
+                slot_lost, on_slot_lost = on_slot_lost, None
+                if slot_lost():
+                    raise SlotLost("free worker slots taken by another run")
 
             if not announced and on_wait_log is not None:
                 announced = True

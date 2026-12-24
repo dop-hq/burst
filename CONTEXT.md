@@ -27,7 +27,7 @@ A limit of `0` or an unreadable external billing response blocks remote executio
 The append-only local spend log at `~/.cache/dop/burst/cost.jsonl`, updated under an exclusive file lock after every ending of a started remote run.
 
 **In-flight cost**:
-The sum of `estimated_cost_usd` across currently live remote runs in `~/.cache/dop/burst/runs/`, counted by the cost brake so parallel lanes never race past a budget.
+The sum of `estimated_cost_usd` across currently live remote runs in `~/.cache/dop/burst/runs/`, counted by the cost brake, which checks and registers a run under one lock so parallel lanes never race past a budget.
 
 **External cost reading**:
 Spend reported directly by a backend provider's billing API (`ExternalCostReading`), combined conservatively with the local ledger via `max(local, external)` to absorb provider billing lag.

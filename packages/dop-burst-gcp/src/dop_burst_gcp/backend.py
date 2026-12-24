@@ -111,10 +111,11 @@ class GcpBurstBackend:
         expected_seconds: float,
         target_config: Mapping[str, Any],
     ) -> float:
-        return round(
-            sum(cost_for(t.cpus, t.memory_gib, expected_seconds) for t in tasks),
-            6,
-        )
+        # `start` gives every task the size of the widest one.
+        cpus = max(t.cpus for t in tasks)
+        memory = max(t.memory_gib for t in tasks)
+        each = self._task_cost(cpus, memory, expected_seconds, target_config)
+        return round(each * len(tasks), 6)
 
     def setup(self, target_config: Mapping[str, Any]) -> dict[str, str]:
         project, region, bucket, repo, _ = _extract_opts(target_config)

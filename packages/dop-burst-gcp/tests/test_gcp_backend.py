@@ -191,6 +191,19 @@ def test_a_short_task_costs_the_billed_minute() -> None:
     assert cost_for(8, 16, 5.0) == cost_for(8, 16, 60.0)
 
 
+@pytest.mark.parametrize("backend_type", [GcpBurstBackend, GcpSpotBurstBackend])
+def test_a_split_is_estimated_at_the_size_every_task_starts_with(
+    backend_type: type[GcpBurstBackend],
+) -> None:
+    backend = backend_type()
+    wide = TaskSpec(cmd=["a"], cpus=8, memory_gib=16)
+    narrow = TaskSpec(key="e2e", cmd=["b"], cpus=2, memory_gib=4)
+
+    estimate = backend.estimate_cost_usd([wide, narrow], 600.0, {})
+
+    assert estimate == pytest.approx(backend.estimate_cost_usd([wide, wide], 600.0, {}))
+
+
 def test_more_cpus_than_cloud_run_allows_fail_before_any_upload(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)

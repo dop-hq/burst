@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -40,6 +40,7 @@ from dop_burst.cancel import (
 from dop_burst.cost import (
     CostEntry,
     CostSummary,
+    brake_lock,
     burst_cache_dir,
     check_cost_brake,
     record_cost,
@@ -72,6 +73,7 @@ from dop_burst.slots import (
     ActiveRun,
     FinishedRun,
     SlotGrant,
+    SlotLost,
     SlotPushRequested,
     SlotWaitTimeout,
     acquire_local_slots,
@@ -125,6 +127,8 @@ class RouteDecision:
     target_policy: TargetPolicy | None = None
     estimated_cost_usd: float = 0.0
     cost_summary: CostSummary | None = None
+    # Local only because slots were free, which another run may take first
+    slots_free: bool = False
 
 
 def _default_run_id() -> str:
@@ -440,8 +444,15 @@ def decide_route(
     broken_reason: str | None = None,
     env: dict[str, str] | None = None,
     backend_loader: Callable[[str], BurstBackend] = load_backend,
+    custom_definition: Path | None = None,
+    definition_init: list[str] | None = None,
+    run_id: str | None = None,
+    reserve: Callable[[RouteDecision], None] | None = None,
 ) -> RouteDecision:
     """Decide whether to run locally or burst to a remote target, with a 1-line reason.
+
+    `reserve` is called with a remote decision while no other run can pass the cost brake;
+    it registers the run, so that the next one counts its estimate as in flight.
 
     Raises:
         UsageError: If the policy does not define the named target or route.
@@ -494,10 +505,12 @@ def decide_route(
             label=label or "",
             expect_s=expected_local_s,
             exclude_pid=os.getpid(),
+            exclude_run_id=run_id,
         )
         if not busy:
             return RouteDecision(
                 place="local",
+                slots_free=True,
                 reason=(
                     f"workers free (need {workers_needed}, {free} free of {policy.local_workers})"
                 ),
@@ -556,39 +569,58 @@ def decide_route(
             timeout_seconds=timeout_s,
         )
         all_tasks = [task, *(extra_tasks or [])]
-        estimate = backend.estimate_cost_usd(all_tasks, expected_remote_s, tpol.options)
-        in_flight = in_flight_cost_usd(cache_dir, target=name)
-        summary = summarize_costs(cache_dir, target=name, in_flight_usd=in_flight)
+        sizing = dict(tpol.options)
+        if cwd is not None:
+            # A definition names the tasks that start and their sizes.
+            sizing["cwd"] = str(cwd)
+        if custom_definition is not None:
+            sizing["custom_definition"] = str(custom_definition.resolve())
+            sizing["definition_init"] = list(definition_init or [])
+        try:
+            estimate = backend.estimate_cost_usd(all_tasks, expected_remote_s, sizing)
+        except Exception as exc:
+            rejection_reasons.append(f"{name}: no estimate ({exc})")
+            continue
 
-        if not forced:
-            read_billed = getattr(backend, "read_billed_cost", None)
-            if callable(read_billed):
-                try:
-                    ext_cost = read_billed(tpol.options)
-                except Exception as exc:
-                    rejection_reasons.append(f"{name}: billing failed ({exc})")
-                    continue
-                if isinstance(ext_cost, ExternalCostReading):
-                    summary = _merge_external_cost(summary, ext_cost)
-
-            brake = check_cost_brake(tpol.limits, summary, estimate)
-            if brake is not None:
-                rejection_reasons.append(f"{name}: {brake}")
+        # The provider is asked before the lock, which every other run waits for.
+        ext_cost: object = None
+        read_billed = getattr(backend, "read_billed_cost", None)
+        if not forced and callable(read_billed):
+            try:
+                ext_cost = read_billed(tpol.options)
+            except Exception as exc:
+                rejection_reasons.append(f"{name}: billing failed ({exc})")
                 continue
 
-        prefix = "forced by operator; " if forced else ("moved by operator; " if pushed else "")
-        return RouteDecision(
-            place="remote",
-            reason=(
-                f"{prefix}{tpol.backend}, {cpus} cpus / {mem} GiB, est. ~${estimate:.4f}; "
-                f"month ${summary.month_usd:.2f} / ${tpol.limits.month_usd:.2f}"
-            ),
-            target_name=name,
-            backend_name=tpol.backend,
-            target_policy=tpol,
-            estimated_cost_usd=estimate,
-            cost_summary=summary,
-        )
+        with brake_lock(cache_dir) if reserve is not None else nullcontext():
+            # In flight before the ledger: a run that ends in between counts twice, never not.
+            in_flight = in_flight_cost_usd(cache_dir, target=name)
+            summary = summarize_costs(cache_dir, target=name, in_flight_usd=in_flight)
+
+            if not forced:
+                if isinstance(ext_cost, ExternalCostReading):
+                    summary = _merge_external_cost(summary, ext_cost)
+                brake = check_cost_brake(tpol.limits, summary, estimate)
+                if brake is not None:
+                    rejection_reasons.append(f"{name}: {brake}")
+                    continue
+
+            prefix = "forced by operator; " if forced else ("moved by operator; " if pushed else "")
+            decision = RouteDecision(
+                place="remote",
+                reason=(
+                    f"{prefix}{tpol.backend}, {cpus} cpus / {mem} GiB, est. ~${estimate:.4f}; "
+                    f"month ${summary.month_usd:.2f} / ${tpol.limits.month_usd:.2f}"
+                ),
+                target_name=name,
+                backend_name=tpol.backend,
+                target_policy=tpol,
+                estimated_cost_usd=estimate,
+                cost_summary=summary,
+            )
+            if reserve is not None:
+                reserve(decision)
+        return decision
 
     joined = "; ".join(rejection_reasons) or "no eligible target"
     return RouteDecision(place="local", reason=f"all remote targets skipped ({joined})")
@@ -914,9 +946,57 @@ def execute_burst(
     if extra_env and extra_tasks:
         extra_tasks = [t.model_copy(update={"env": {**extra_env, **t.env}}) for t in extra_tasks]
 
+    run_id = _default_run_id()
+    outer_run_id = e.get(RUN_ID_ENV) or ""
+    group = e.get(GROUP_ENV) or outer_run_id or run_id
+    called_at = time.time()
+    signals = CancelSignals()
+    persistent_run_dir = logs_dir(cache) / run_id
+    remote_note: ActiveRun | None = None
+    remote_note_path: Path | None = None
+
+    def _reserve(chosen: RouteDecision) -> None:
+        """Register the remote run, whose estimate counts as in flight from here on."""
+        nonlocal remote_note, remote_note_path
+        assert chosen.target_name is not None and chosen.target_policy is not None
+        # From its note on the run can be cancelled, so a signal must no longer kill it.
+        signals.install()
+        remote_note = ActiveRun(
+            run_id=run_id,
+            pid=os.getpid(),
+            mode="remote",
+            cmd=cmd,
+            cwd=str(cwd),
+            started_at=called_at,
+            run_started_at=time.time(),
+            workers=0,
+            workers_needed=0,
+            budget=policy.local_workers,
+            state="running",
+            label=run_label,
+            task_id=effective_task_id,
+            branch=branch,
+            route_reason=chosen.reason,
+            target=chosen.target_name,
+            backend=chosen.target_policy.backend,
+            estimated_cost_usd=chosen.estimated_cost_usd,
+            log_path=str(persistent_run_dir / "artifacts" / "log.txt"),
+            commit_run=commit_run,
+            phase="bundling",
+            group=group,
+            expected_seconds=read_expected_seconds(
+                cache, history_id, cmd, "remote", label=run_label, files_count=files_count
+            ),
+        )
+        remote_note_path = register_active_run(cache, remote_note)
+
     try:
         _check_extra_tasks(extra_tasks or [], custom_definition)
         decision = decide_route(
+            custom_definition=custom_definition,
+            definition_init=definition_init,
+            run_id=run_id,
+            reserve=None if dry_run else _reserve,
             policy=policy,
             cmd=cmd,
             repo_id=repo_id,
@@ -947,17 +1027,12 @@ def execute_burst(
     if dry_run:
         return 0, decision
 
-    run_id = _default_run_id()
-    outer_run_id = e.get(RUN_ID_ENV) or ""
-    group = e.get(GROUP_ENV) or outer_run_id or run_id
     e = {**e, RUN_ID_ENV: run_id, GROUP_ENV: group}
-    called_at = time.time()
 
     def _forward_progress(data: dict[str, Any]) -> None:
         # The run around this one reads its command's output, so it learns the progress there.
         if outer_run_id:
             out(f"{PROGRESS_PREFIX}{json.dumps(data, separators=(',', ':'))}\n")
-    persistent_run_dir = logs_dir(cache) / run_id
     persistent_log = (
         (artifacts_out / "log.txt")
         if artifacts_out is not None
@@ -1010,7 +1085,6 @@ def execute_burst(
             ),
         )
 
-    signals = CancelSignals()
     signals.install()
 
     if decision.place == "local":
@@ -1037,18 +1111,23 @@ def execute_burst(
             group=group,
         )
         local_note_path = register_active_run(cache, note)
-        pushed_decision: RouteDecision | None = None
+        moved_decision: RouteDecision | None = None
 
-        def _on_push(force: bool) -> bool:
-            nonlocal pushed_decision
+        def _decide_again(*, pushed: bool, force: bool) -> RouteDecision:
+            nonlocal moved_decision
             cand = decide_route(
+                custom_definition=custom_definition,
+                definition_init=definition_init,
+                run_id=run_id,
+                reserve=_reserve,
                 policy=policy,
                 cmd=cmd,
                 repo_id=repo_id,
                 cache_dir=cache,
                 cwd=repo_root,
                 extra_tasks=extra_tasks,
-                mode_override=None,
+                # A push overrides the mode of the call; a lost slot does not.
+                mode_override=None if pushed else mode_override,
                 target_override=target_override,
                 route_name=route_name,
                 cpus_override=cpus_override,
@@ -1057,12 +1136,21 @@ def execute_burst(
                 workers_needed=workers_needed,
                 files_count=files_count,
                 label=run_label,
-                pushed=True,
+                pushed=pushed,
                 force=force,
                 broken_reason=broken_reason,
                 env=e,
                 backend_loader=backend_loader,
             )
+            if cand.place == "remote":
+                moved_decision = cand
+            return cand
+
+        def _on_slot_lost() -> bool:
+            return _decide_again(pushed=False, force=False).place == "remote"
+
+        def _on_push(force: bool) -> bool:
+            cand = _decide_again(pushed=True, force=force)
             answer_push_mark(
                 cache,
                 run_id,
@@ -1070,7 +1158,6 @@ def execute_burst(
                 reason=cand.reason,
             )
             if cand.place == "remote":
-                pushed_decision = cand
                 return True
             err(f"burst: push stayed local ({cand.reason})\n")
             return False
@@ -1096,12 +1183,12 @@ def execute_burst(
                         ),
                         on_push_request=_on_push,
                         on_wait_log=err,
+                        on_slot_lost=_on_slot_lost if decision.slots_free else None,
                     )
-                except SlotPushRequested:
-                    assert pushed_decision is not None
-                    decision = pushed_decision
-                    # Leave the answered .remote mark for push_waiting_run() to read and delete.
-                    local_note_path.unlink(missing_ok=True)
+                except (SlotPushRequested, SlotLost):
+                    assert moved_decision is not None
+                    # The remote note has taken the place of the local one under the same run id.
+                    decision = moved_decision
                     err(
                         f"burst: {cmd_preview} -> {decision.target_name} ({decision.reason})\n"
                     )
@@ -1218,7 +1305,6 @@ def execute_burst(
     local_log = art_dir / "log.txt"
     persistent_log = local_log
 
-    remote_note_path: Path | None = None
     handle: BurstHandle | None = None
     target_cfg: dict[str, Any] = {
         **tpol.options,
@@ -1232,10 +1318,13 @@ def execute_burst(
     def _charge(
         execution: BurstHandle, seconds: float, exit_code: int, measured: float | None
     ) -> float:
+        # A backend names the size it started when that differs from the target's.
+        started_cpus = int(execution.meta.get("cpus", cpus))
+        started_mem = int(execution.meta.get("memory_gib", mem))
         cost = measured
         if cost is None:
             try:
-                cost = backend.estimate_cost_usd(all_tasks, seconds, tpol.options)
+                cost = backend.estimate_cost_usd(all_tasks, seconds, target_cfg)
             except Exception:
                 cost = execution.estimated_cost_usd
         try:
@@ -1248,8 +1337,8 @@ def execute_burst(
                     backend=tpol.backend,
                     cost_usd=round(cost, 6),
                     duration_seconds=seconds,
-                    cpus=cpus,
-                    memory_gib=mem,
+                    cpus=started_cpus,
+                    memory_gib=started_mem,
                     exit_code=exit_code,
                 ),
             )
@@ -1323,34 +1412,7 @@ def execute_burst(
         return sender
 
     try:
-        remote_note = ActiveRun(
-            run_id=run_id,
-            pid=os.getpid(),
-            mode="remote",
-            cmd=cmd,
-            cwd=str(cwd),
-            started_at=called_at,
-            run_started_at=time.time(),
-            workers=0,
-            workers_needed=0,
-            budget=policy.local_workers,
-            state="running",
-            label=run_label,
-            task_id=effective_task_id,
-            branch=branch,
-            route_reason=decision.reason,
-            target=decision.target_name,
-            backend=tpol.backend,
-            estimated_cost_usd=decision.estimated_cost_usd,
-            log_path=str(local_log),
-            commit_run=commit_run,
-            phase="bundling",
-            group=group,
-            expected_seconds=read_expected_seconds(
-                cache, history_id, cmd, "remote", label=run_label, files_count=files_count
-            ),
-        )
-        remote_note_path = register_active_run(cache, remote_note)
+        assert remote_note is not None and remote_note_path is not None
         bundle = create_workspace_bundle(repo_root, bundle_dir)
         # A runner starts in the root of the bundle; the tasks belong where the caller stands
         rel_dir = cwd.resolve().relative_to(repo_root).as_posix()
@@ -1421,9 +1483,7 @@ def execute_burst(
             if handle.url:
                 err(f"burst: started {handle.execution_id} ({handle.url})\n")
 
-        if handle.run_id != run_id:
-            # A re-attached execution keeps the run id its cancel marks are filed under.
-            unregister_active_run(remote_note_path)
+        reserved_path = remote_note_path
         remote_note = remote_note.model_copy(
             update={
                 "run_id": handle.run_id,
@@ -1435,6 +1495,14 @@ def execute_burst(
             }
         )
         remote_note_path = register_active_run(cache, remote_note)
+        facts.update(
+            cpus=int(handle.meta.get("cpus", cpus)),
+            memory_gib=int(handle.meta.get("memory_gib", mem)),
+        )
+        if handle.run_id != run_id:
+            # A re-attached execution keeps the run id its cancel marks are filed under.
+            # Its note is written first, so the run never drops out of what is in flight.
+            unregister_active_run(reserved_path)
 
         by_task: dict[str, dict[str, Any]] = {}
 
@@ -1445,6 +1513,7 @@ def execute_burst(
             if len(all_tasks) > 1:
                 data = {"tasks": dict(by_task)}
             facts["progress"] = data
+            assert remote_note is not None
             remote_note = remote_note.model_copy(update={"progress": data})
             assert remote_note_path is not None
             update_active_run(remote_note_path, remote_note)

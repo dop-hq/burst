@@ -5,6 +5,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -55,6 +57,16 @@ class CostSummary(BaseModel):
 
 def ledger_path(cache_dir: Path) -> Path:
     return cache_dir / "cost.jsonl"
+
+
+@contextmanager
+def brake_lock(cache_dir: Path) -> Iterator[None]:
+    """Hold the lock under which one run at a time passes the cost brake and registers."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Closing the file releases the lock.
+    with (cache_dir / "brake.lock").open("a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
 
 
 def record_cost(cache_dir: Path, entry: CostEntry) -> None:

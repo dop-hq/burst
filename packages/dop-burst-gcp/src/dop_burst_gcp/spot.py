@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from dop_burst.plugin import (
@@ -14,7 +14,6 @@ from dop_burst.plugin import (
     BurstJobRequest,
     BurstPoll,
     TaskOutcome,
-    TaskSpec,
 )
 from dop_burst_gcp.auth import TokenProvider
 from dop_burst_gcp.backend import GcpBurstBackend, _extract_opts
@@ -147,18 +146,6 @@ class GcpSpotBurstBackend(GcpBurstBackend):
         )
         meta = {"job_id": job_id, "machine_type": machine, "reserve_seconds": reserve}
         return name, url, meta
-
-    def estimate_cost_usd(
-        self,
-        tasks: Sequence[TaskSpec],
-        expected_seconds: float,
-        target_config: Mapping[str, Any],
-    ) -> float:
-        # Every task runs on a VM of the widest task's size
-        cpus = max(t.cpus for t in tasks)
-        memory = max(t.memory_gib for t in tasks)
-        each = self._task_cost(cpus, memory, expected_seconds, target_config)
-        return round(each * len(tasks), 6)
 
 
 __all__ = ["GcpSpotBurstBackend"]

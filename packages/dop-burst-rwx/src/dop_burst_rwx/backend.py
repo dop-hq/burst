@@ -33,6 +33,7 @@ from dop_burst_rwx.definition import (
     generate_default_ci_yml,
     wrap_custom_definition,
 )
+from dop_burst_rwx.estimate import BilledTasks, billed_tasks
 from dop_burst_rwx.logs import (
     extract_body_lines,
     find_stamped_exit_line,
@@ -121,6 +122,21 @@ def _find_tar_file(directory: Path) -> Path | None:
     return None
 
 
+def _definition_tasks(target_config: Mapping[str, Any]) -> list[BilledTasks] | None:
+    """The tasks a `--definition` run starts, as its file sizes them; `None` without one."""
+    custom = target_config.get("custom_definition")
+    if not custom:
+        return None
+    path = Path(str(custom))
+    cwd = target_config.get("cwd")
+    pairs = (str(item).partition("=") for item in target_config.get("definition_init", []))
+    return billed_tasks(
+        path.read_text(encoding="utf-8"),
+        init={key: value for key, _, value in pairs},
+        rwx_dir=Path(str(cwd)) / ".rwx" if cwd else path.parent,
+    )
+
+
 class RwxBurstBackend:
     """BurstBackend executing tasks on RWX Cloud via the `rwx` CLI."""
 
@@ -134,6 +150,10 @@ class RwxBurstBackend:
         expected_seconds: float,
         target_config: Mapping[str, Any],
     ) -> float:
+        defined = _definition_tasks(target_config)
+        if defined is not None:
+            billed_s = max(RWX_MIN_BILLED_SECONDS, expected_seconds)
+            return round(sum(t.count * t.usd_per_second for t in defined) * billed_s, 6)
         return round(
             sum(estimate_task_cost_usd(t.cpus, expected_seconds, task_key=t.key) for t in tasks),
             6,
@@ -160,6 +180,7 @@ class RwxBurstBackend:
         task_keys: list[str]
         task_cpus: dict[str, int] = {}
         reserve = RUN_RESERVE_SECONDS
+        defined = _definition_tasks(req.target_config)
 
         try:
             if custom_def_raw:
@@ -193,10 +214,6 @@ class RwxBurstBackend:
                     req.title,
                     "--json",
                 ]
-                for tkey in task_keys:
-                    task_cpus[tkey] = fit_rwx_cpus(
-                        req.tasks[0].cpus if req.tasks else 4, task_key=tkey
-                    )
             else:
                 def_rel = str(req.target_config.get("definition", ".rwx/ci.yml"))
                 def_path = cwd / def_rel
@@ -273,6 +290,13 @@ class RwxBurstBackend:
 
         run_id = str(parsed["RunID"])
         run_url = str(parsed["RunURL"]) if parsed.get("RunURL") else None
+        size: dict[str, Any] = {}
+        if defined is not None:
+            size = {
+                "cpus": max(t.cpus for t in defined),
+                "memory_gib": max(t.memory_gib for t in defined),
+                "usd_per_second": sum(t.count * t.usd_per_second for t in defined),
+            }
         return BurstHandle(
             run_id=req.run_id,
             backend=self.name,
@@ -288,6 +312,7 @@ class RwxBurstBackend:
                 "task_cpus": task_cpus,
                 "artifacts_expected": artifacts_expected,
                 "reserve_seconds": reserve,
+                **size,
             },
         )
 
@@ -362,13 +387,17 @@ class RwxBurstBackend:
         measured_cost: float | None = None
         if all_done:
             wall = max(1.0, time.time() - handle.started_at)
-            measured_cost = round(
-                sum(
-                    estimate_task_cost_usd(task_cpus.get(tkey, 4), wall, task_key=tkey)
-                    for tkey in task_keys
-                ),
-                6,
-            )
+            if "usd_per_second" in handle.meta:
+                billed_s = max(RWX_MIN_BILLED_SECONDS, wall)
+                measured_cost = round(float(handle.meta["usd_per_second"]) * billed_s, 6)
+            else:
+                measured_cost = round(
+                    sum(
+                        estimate_task_cost_usd(task_cpus.get(tkey, 4), wall, task_key=tkey)
+                        for tkey in task_keys
+                    ),
+                    6,
+                )
 
         return BurstPoll(
             done=all_done,

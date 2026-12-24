@@ -12,6 +12,7 @@ Both checks therefore need a runner that shares the test host's filesystem, such
 `dop-burst-gcp` executes tasks on Google Cloud Run Jobs Gen2 MicroVMs (3 to 8 second cold start, no Spot preemption, up to 8 vCPUs and 32 GiB RAM per task).
 A task that asks for more than 8 vCPUs fails before anything is uploaded.
 
+- **Task size:** every task of a run starts with the largest `cpus` and `memory_gib` among them, and is estimated and booked at that size.
 - **Time limit:** the runner ends the command at the task timeout (exit `124`); the Cloud Run task timeout is 10 minutes longer so that setup and upload fit.
 - **Lost results:** an execution that completes without a task's `result-<key>.json` exits `78`; the `error` names every such file, what the execution's failed conditions (or else its `Completed` condition) say, and the newest system log line of the execution, such as `Billing disabled. Shutting down instance.`
 - **System log access:** that line comes from Cloud Logging and needs `roles/logging.viewer` (or another role with `logging.logEntries.list`) for the local `gcloud` account; the `error` leaves it out when the log is unreadable or does not hold the line yet.
@@ -41,6 +42,10 @@ A VM takes longer to start than a Cloud Run Job (boot and image pull).
 - **Signals:** `rwx run` and `rwx cancel` run in a session of their own, so a signal to the caller's process group leaves them to report the `RunID` and to send the cancel; `cancel` waits 8 seconds for `rwx cancel` and leaves a slower one running.
 - **No `--wait`:** launches via `rwx run <def> ... --json`, persists `RunID`/`RunURL` immediately, polls `rwx results --task <key> --json`, and reads verdicts from downloaded `.tar` artifacts (`run.json`) so red tests (`1`) never collapse with infrastructure failures (`78`).
 - **Compute-Optimized sizing:** fits requested CPUs to valid RWX sizes (`2, 4, 8, 16, 32, 64`), caps `e2e` tasks at `8` vCPUs, requests `cpus` without `memory` (`$0.000062/vCPU-s`), enforces RWX's 60-second minimum bill per task, and floors task timeouts at 10 minutes.
+- **Definition estimate:** for `--definition`, the estimate, the runs in flight and the ledger count every task in the file, `call:` packages included, at the size of its `runner` or `defaults.runner` key (2 vCPUs and 8 GiB without either), priced at the cheapest tier that fits.
+  `parallel` and embedded runs (`${{ run.dir }}/<file>`) are multiplied out, with `${{ init.* }}` read from `--init` or `on.cli.init`; a dynamic `parallel` counts as its `tasks-limit`, else 16.
+  A runner size from another expression, a GPU runner, dynamic tasks and a generated embedded definition cannot be estimated, so the run stays local and the route line says why.
+- **Target definition estimate:** without `--definition`, each task is estimated at the `cpus` asked for, fitted to an RWX size.
 - **Time limit:** the wrapper ends the command with `timeout` at the task timeout (exit `124`), and the RWX task timeout is 10 minutes longer so that artifacts are kept.
 - **Fail-closed billing (`read_billed_cost`):** queries `rwx billing usage --json` across month boundaries when the 7-day window spans two months and rejects the target fail-closed on any CLI error, timeout, or non-finite `CostInDollars`.
 - **Workspace and shell traps:** keeps temporary definitions inside `<repo>/.rwx/` (avoiding the 5 MiB `--dir .` upload cap) and removes them in `finally`, defaults `commit-sha` to `${{ event.git.sha }}` so unpushed commits ride in RWX's patch, runs `git add -A` before the body so `git ls-files` sees renamed files, excludes `.rwx` from `tree.txt`, runs `unset CI`, and uses process substitution `> >(tee -a ...)` instead of `| tee` so orphaned children cannot deadlock the task.

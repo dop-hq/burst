@@ -8,6 +8,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Added
 
+- `BurstBackend.estimate_cost_usd` gets `cwd` and, for a `--definition` run, `custom_definition` and `definition_init` in its target options, and may raise to skip the target; `handle.meta["cpus"]` and `handle.meta["memory_gib"]` set the size the ledger records (`CONTRACT_VERSION = "1.5"`; a backend built against `1.5` needs a core at `1.5`).
 - `https_clone_url` in `dop_burst.plugin` rewrites a git remote as an HTTPS URL without user name or token (`CONTRACT_VERSION = "1.4"`; a backend built against `1.4` needs a core at `1.4`).
 - A local command reads the number of worker slots granted to its run from `DOP_BURST_WORKERS`.
 - `BurstPoll.poll_error` reports a poll that could not read the provider; `RUN_RESERVE_SECONDS`, `SETUP_RESERVE_SECONDS` and `handle.meta["reserve_seconds"]` bound a run (`CONTRACT_VERSION = "1.3"`; a backend built against `1.3` needs a core at `1.3`).
@@ -26,6 +27,9 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Fixed
 
+- Parallel runs that together exceed a limit no longer all start remotely: the cost brake checks and registers a run under one lock.
+- A run that loses the free slot it saw decides its route once more instead of only waiting.
+- A split run on `gcp` is estimated at the largest task size, which every task starts with, and a `--definition` run on RWX at the tasks and runner sizes of its file.
 - A token in the `origin` URL stays out of the RWX definition and of the `allowed_origins` rejection message.
 - **Breaking:** RWX without a definition file exits `78` when neither `options.repository` nor `origin` names a network remote, instead of cloning a placeholder repository.
 - `--setup` writes no policy file, so it cannot hide the one in force; it prints the snippet to merge. `--setup` and `--sync-image` without a target say what is missing.

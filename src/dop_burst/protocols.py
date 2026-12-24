@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-CONTRACT_VERSION = "1.4"
+CONTRACT_VERSION = "1.5"
 
 SLOT_WAIT_EXIT = 76
 REMOTE_FAILED_EXIT = 78
@@ -73,6 +73,8 @@ class BurstHandle(BaseModel):
 
     `meta["reserve_seconds"]` replaces `RUN_RESERVE_SECONDS` for an execution that may
     rightly outlast it, such as one the provider retries.
+    `meta["cpus"]` and `meta["memory_gib"]` name the largest task where it differs from the
+    target's size; the cost ledger records them.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -149,6 +151,12 @@ class BurstBackend(Protocol):
     ) -> float:
         """Estimate gross USD cost for running `tasks` for `expected_seconds`.
 
+        The cost brake and the runs in flight count this value, so it is never below the size
+        and number of tasks `start` launches for the same input.
+        To route and to book a run, the core adds to the target options `cwd` (the repository
+        root) and, for a `--definition` run, `custom_definition` and `definition_init`, which
+        decide what starts instead of `tasks`.
+
         Args:
             tasks: Task specifications to size and price.
             expected_seconds: Expected wall duration in seconds.
@@ -156,6 +164,9 @@ class BurstBackend(Protocol):
 
         Returns:
             Estimated gross cost in USD.
+
+        Raises:
+            ValueError: If what starts cannot be sized; the core then skips the target.
         """
         ...
 

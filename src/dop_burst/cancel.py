@@ -45,7 +45,7 @@ class CancelSignals:
             return
         for signum in CANCEL_SIGNALS:
             previous = signal.getsignal(signum)
-            if previous == signal.SIG_IGN:
+            if previous == signal.SIG_IGN or signum in self._previous:
                 continue
             signal.signal(signum, self._on_signal)
             self._previous[signum] = signal.SIG_DFL if previous is None else previous
