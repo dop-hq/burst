@@ -439,12 +439,13 @@ def _policy_payload(
     base_policy, resolved = load_burst_policy(policy_path)
     eff = resolve_effective_policy(base_policy, cache_dir, profile_override=profile_override)
     pol = eff.policy
-    state = read_policy_state(cache_dir)
+    # Only a state that was read can have chosen the profile
+    until = read_policy_state(cache_dir).profile_until if eff.profile_from == "stored" else None
     return {
         "policy_path": str(resolved) if resolved else None,
         "profile": eff.profile,
         "profile_from": eff.profile_from,
-        "profile_until": state.profile_until if eff.profile_from == "stored" else None,
+        "profile_until": until,
         "broken_reason": eff.broken_reason,
         "env_problems": eff.env_problems,
         "overrides": eff.overrides,
@@ -878,7 +879,11 @@ def burst(
         raise typer.Exit(0)
 
     if unset_override is not None:
-        unset_policy_override(cache_dir, unset_override)
+        try:
+            unset_policy_override(cache_dir, unset_override)
+        except ValueError as exc:
+            err_console.print(f"burst: {exc}")
+            raise typer.Exit(2) from None
         console.print(f"Removed burst override '{unset_override}'.")
         raise typer.Exit(0)
 
@@ -971,7 +976,7 @@ def burst(
         quiet=quiet,
         cache_dir=cache_dir,
     )
-    if dry_run and as_json:
+    if dry_run and as_json and exit_code == 0:
         payload = {
             "place": decision.place,
             "reason": decision.reason,

@@ -15,8 +15,8 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--when-busy`: burst remotely only when local worker slots are busy and expected local duration is at least `under_minutes`.
 - `--always`: always burst remotely unless blocked by `DOP_BURST=0`, `allowed_origins`, or the cost brake.
 - `--local`: force local execution.
-- `--target <name>`: select one named target from `policy.yaml` (required for `opt_in: true` targets).
-- `--route <name>`: select a named route from `burst.routes` (default `burst.default_route`).
+- `--target <name>`: select one named target from `policy.yaml` (required for `opt_in: true` targets); an unknown name exits `2`.
+- `--route <name>`: select a named route from `burst.routes` (default `burst.default_route`); an unknown name exits `2` while the policy state and profile are readable (see [Unknown names](routing.md#unknown-names-and-unreadable-state)).
 - `--profile <name>`: use one named profile from `burst.profiles` for this call.
 - `--cpus <n>`: override remote vCPU count for the primary task.
 - `--memory-gib <n>`: override remote memory in GiB for the primary task.
@@ -31,7 +31,7 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--commit-run`: mark the active run note as a detached commit run.
 - `--fresh`: skip finished remote content-key reuse.
 - `--env <KEY=VAL>`: pass an environment variable to the command (repeatable).
-- `--extra-task <key:cpus:cmd>`: run an additional parallel task alongside `run` (repeatable, for example `--extra-task "e2e:8:pnpm e2e"`).
+- `--extra-task <key:cpus:cmd>`: run an additional task besides `run`, side by side on a remote target and one after another locally (repeatable, for example `--extra-task "e2e:8:pnpm e2e"`); see [Execution](execution.md#split-tasks-and-dop-flow-cost-export).
 - `--definition <path>`: wrap and run an arbitrary `.rwx` YAML definition with timeout, cleanup, watchdog, and cost brake.
 - `--init <k=v>`: pass an `--init` parameter to `--definition` (repeatable).
 - `--artifacts-out <path>`: copy the downloaded artifacts (`log.txt`, `run.json`, `tree.txt`, and custom files) to `<path>` when the run ends, replacing those three files of an earlier run.

@@ -43,6 +43,22 @@ def format_exit_line(code: int, leftover_names: list[str], run_id: str) -> str:
     return f"{EXIT_LINE_PREFIX}{code} run={run_id} (body ended, {count}{suffix})"
 
 
+def in_directory(cmd: list[str], rel_dir: str) -> list[str]:
+    """Return `cmd` run from `rel_dir`, below the directory the runner starts a command in.
+
+    The change of directory travels inside the command, so every backend and every runner image
+    applies it. A runner without the directory exits `78` instead of running `cmd` elsewhere.
+    """
+    if not rel_dir:
+        return cmd
+    script = (
+        'cd "./$1" 2>/dev/null || '
+        '{ echo "dop-burst: directory $1 is not in the bundle" >&2; exit 78; }; '
+        'shift; exec "$@"'
+    )
+    return ["sh", "-c", script, "sh", rel_dir, *cmd]
+
+
 def parse_exit_line(line: str, run_id: str) -> int | None:
     """Extract the exit code from the exit line of one run.
 

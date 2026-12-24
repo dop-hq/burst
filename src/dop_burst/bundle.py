@@ -13,6 +13,8 @@ from pathlib import Path
 from dop_burst.protocols import WorkspaceBundle
 
 RUNNER_HIDDEN_DIR = ".rwx"
+# Adapters name the definition copies they put in that directory for one launch like this
+_TEMPORARY_PREFIX = ".dop-burst-"
 
 
 def _is_runner_hidden(rel_path: str) -> bool:
@@ -86,6 +88,32 @@ def compute_working_tree_hash(root: Path) -> str:
         )
         tree_proc = _git(root, ["write-tree"], env=git_env)
         return tree_proc.stdout.decode("utf-8").strip()
+
+
+def digest_runner_files(root: Path, definition: str | None = None) -> str:
+    """Digest the runner inputs of `root` that the expected tree may leave out.
+
+    These are every file under the runner-hidden directory, without the temporary copies adapters
+    put there, and the file `definition` names, which may be git-ignored or outside `root`.
+    """
+    files: list[Path] = []
+    visited: set[str] = set()
+    for folder, dirs, names in os.walk(root / RUNNER_HIDDEN_DIR, followlinks=True):
+        real = os.path.realpath(folder)
+        if real in visited:
+            dirs.clear()
+            continue
+        visited.add(real)
+        files.extend(Path(folder) / n for n in names if not n.startswith(_TEMPORARY_PREFIX))
+    named = [(os.fsencode(p.relative_to(root)), p) for p in sorted(files)]
+    if definition is not None:
+        named.append((os.fsencode(definition), root / definition))
+
+    digest = hashlib.sha256()
+    for name, path in named:
+        content = hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b""
+        digest.update(name + b"\0" + content + b"\0")
+    return digest.hexdigest()
 
 
 def _parse_diff_tree_z(raw: bytes) -> tuple[list[str], list[str]]:

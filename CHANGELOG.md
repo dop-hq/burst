@@ -16,10 +16,17 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - **Breaking:** the exit line reads `burst: exit=<code> run=<run id> (body ended, …)`, only the line with the run's own id counts, and `parse_exit_line` takes that id as a second argument (`CONTRACT_VERSION = "1.3"`). An adapter's wrapper writes `BurstJobRequest.run_id` into the line. Rebuild `gcp` and `gcp-spot` runner images with `--sync-image`; an older image prints a line that counts for nothing, so its watchdog stays idle.
 - A remote run writes its live log into its run directory and copies the artifacts to `--artifacts-out` when it ends.
 - `CONTRACT_VERSION` `1.3` also covers cancellation: `cancel` of a backend has to stop the command and send its request at once, and the `cancel` contract check fails a command that still writes afterwards. An adapter whose runner is not on the test host's filesystem cannot run that check.
+- **Breaking:** an unknown `--target`, `--route`, `default_route` or `prefer` entry exits `2` instead of running locally or on any target. Define the name in `policy.yaml` or drop it from the call. The route `default` needs no entry.
+- **Breaking:** a spend limit is a finite number; replace `.inf` in `policy.yaml` with an amount.
+- The content key of a remote run covers its directory, the target's backend, `prepare_cmd`, `options`, the files under `.rwx` and the file `options.definition` names, so results cached by an earlier version are not reused.
+- The duration history of a call with `--extra-task` is kept apart from that of the command alone.
 
 ### Fixed
 
 - A `gcp` run whose execution ends without task results names every missing `result-<key>.json`, the Cloud Run condition message and the last system log line, instead of only the last missing file.
+- A run routed to the local machine executes every `--extra-task` and judges all of them. A task key that is taken, and `--extra-task` with `--definition`, exit `2`. `--env` reaches extra tasks too.
+- A command started in a subdirectory runs in that directory on remote targets as it does locally; the runner needs a POSIX `sh` and no image rebuild.
+- An unreadable `policy-state.json` keeps runs local and says so, instead of dropping its overrides, and `nan` or `inf` is refused as a limit from `--set-override` and the spend variables.
 - A remote run without `--definition` whose `tree.txt` is missing or empty exits `78` instead of passing unchecked, and the tree of every task is checked.
 - Files an earlier run left in `--artifacts-out` no longer reach the verdict, and the same call with the same `--artifacts-out` no longer exits `78`.
 - `--definition` with several green tasks exits `0`, the watchdog works for several tasks on RWX, and an exit line split across two polls or printed after output without a final newline is found.

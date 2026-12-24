@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -36,14 +37,18 @@ _VALID_MODES: tuple[str, ...] = ("always", "when-busy", "never")
 _VALID_PLACES: tuple[str, ...] = ("local", "remote")
 
 
+class PolicyStateError(ValueError):
+    """`policy-state.json` exists, but its profile and overrides cannot be read."""
+
+
 class CostLimits(BaseModel):
     """Spend limits in USD for one burst target."""
 
     model_config = ConfigDict(extra="forbid")
 
-    day_usd: float = Field(default=3.0, ge=0.0)
-    week_usd: float = Field(default=10.0, ge=0.0)
-    month_usd: float = Field(default=35.0, ge=0.0)
+    day_usd: float = Field(default=3.0, ge=0.0, allow_inf_nan=False)
+    week_usd: float = Field(default=10.0, ge=0.0, allow_inf_nan=False)
+    month_usd: float = Field(default=35.0, ge=0.0, allow_inf_nan=False)
 
 
 class CostLimitsOverride(BaseModel):
@@ -51,9 +56,9 @@ class CostLimitsOverride(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    day_usd: float | None = Field(default=None, ge=0.0)
-    week_usd: float | None = Field(default=None, ge=0.0)
-    month_usd: float | None = Field(default=None, ge=0.0)
+    day_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    week_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    month_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
 
 
 class TargetPolicy(BaseModel):
@@ -233,7 +238,7 @@ def _apply_env_overrides(policy: BurstPolicy, env: dict[str, str]) -> BurstPolic
             val = float(raw)
         except ValueError:
             continue
-        if val >= 0.0:
+        if math.isfinite(val) and val >= 0.0:
             overrides[field_name] = val
 
     return _apply_limit_overrides(policy, overrides)
@@ -269,15 +274,25 @@ def policy_state_path(cache_dir: Path) -> Path:
 
 
 def read_policy_state(cache_dir: Path) -> PolicyState:
-    """Read `policy-state.json`, without a profile whose `profile_until` has passed."""
+    """Read `policy-state.json`, without a profile whose `profile_until` has passed.
+
+    Raises:
+        PolicyStateError: If the file exists but it, or one of its overrides, cannot be read.
+            Its overrides may lower a limit, so no caller may go on as if there were none.
+    """
     path = policy_state_path(cache_dir)
-    if not path.is_file():
-        return PolicyState()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         state = PolicyState.model_validate(raw)
-    except Exception:
+        for key, value in state.overrides.items():
+            parse_override_value(_normalize_override_key(key), str(value))
+    except FileNotFoundError:
         return PolicyState()
+    except (OSError, ValueError) as exc:
+        why = str(exc).splitlines()[0]
+        raise PolicyStateError(
+            f"unreadable policy state {path} ({why}); --reset-policy clears it"
+        ) from exc
     if state.profile_until is not None and state.profile_until <= time.time():
         return state.model_copy(update={"profile": None, "profile_until": None})
     return state
@@ -303,19 +318,26 @@ def _write_policy_state(cache_dir: Path, state: PolicyState) -> None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
+def _parse_amount(key: str, raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"{key} must be a finite number, got {raw}")
+    return val
+
+
 def parse_override_value(key: str, raw: str) -> Any:
     """Parse and validate a CLI override string for `set_policy_override`."""
     k = key.strip()
     v = raw.strip()
     if k in {"day", "day_usd", "week", "week_usd", "month", "month_usd"}:
-        val = float(v)
+        val = _parse_amount(k, v)
         if val < 0.0:
             raise ValueError(f"{k} must be >= 0, got {raw}")
         return val
     if k in {"under", "under_minutes"}:
         if v.lower() == "none":
             return 0.0
-        val = float(v)
+        val = _parse_amount(k, v)
         if val < 0.0:
             raise ValueError(f"{k} must be >= 0 or 'none', got {raw}")
         return val
@@ -486,9 +508,17 @@ def resolve_effective_policy(
     profile_override: str | None = None,
     env: dict[str, str] | None = None,
 ) -> EffectivePolicy:
-    """Resolve active profile, persisted overrides, and environment overrides."""
+    """Resolve active profile, persisted overrides, and environment overrides.
+
+    An unreadable policy state sets `broken_reason`, which keeps every run local.
+    """
     e = env if env is not None else dict(os.environ)
-    state = read_policy_state(cache_dir)
+    broken_reason: str | None = None
+    try:
+        state = read_policy_state(cache_dir)
+    except PolicyStateError as exc:
+        state = PolicyState()
+        broken_reason = str(exc)
     env_profile = e.get(PROFILE_ENV) or None
     chosen_profile: str | None = None
     profile_from: Literal["env", "stored", "default", "none"] = "none"
@@ -509,13 +539,14 @@ def resolve_effective_policy(
         chosen_profile = next(iter(policy.profiles))
         profile_from = "default"
 
-    broken_reason: str | None = None
     effective = policy
     if chosen_profile is not None:
         prof = policy.profiles.get(chosen_profile)
         if prof is None:
             available = ", ".join(policy.profiles.keys()) or "none"
-            broken_reason = f"invalid profile '{chosen_profile}' (available: {available})"
+            broken_reason = broken_reason or (
+                f"invalid profile '{chosen_profile}' (available: {available})"
+            )
         else:
             effective = _apply_profile(effective, prof)
 
@@ -538,6 +569,8 @@ def resolve_effective_policy(
         try:
             val = float(raw)
         except ValueError:
+            val = math.nan
+        if not math.isfinite(val):
             env_problems.append(f"{env_key}={raw} is not a valid amount")
             continue
         if val < 0.0:

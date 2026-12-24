@@ -22,7 +22,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from dop_burst.bundle import BundleError, compute_repo_id, create_workspace_bundle, git_toplevel
+from dop_burst.bundle import (
+    BundleError,
+    compute_repo_id,
+    create_workspace_bundle,
+    digest_runner_files,
+    git_toplevel,
+)
 from dop_burst.cancel import (
     Cancelled,
     CancelSignals,
@@ -88,7 +94,7 @@ from dop_burst.slots import (
     write_cancel_mark,
     write_push_mark,
 )
-from dop_burst.wrapper import parse_exit_line
+from dop_burst.wrapper import in_directory, parse_exit_line
 
 # The run a command was started by, and the call all runs of one group belong to
 RUN_ID_ENV = "DOP_BURST_RUN_ID"
@@ -98,6 +104,11 @@ MAX_UNREADABLE_POLLS = 10
 DEFAULT_EXPECTED_SECONDS = 300.0
 RESUME_MAX_AGE_SECONDS = 3600.0
 PUSH_WAIT_SECONDS = 10.0
+USAGE_EXIT = 2
+
+
+class UsageError(ValueError):
+    """A call that names something unknown or asks for tasks no verdict could cover."""
 
 
 @dataclass(frozen=True)
@@ -150,10 +161,36 @@ def _current_branch(cwd: Path) -> str | None:
     return name or None
 
 
-def _content_key(expected_tree: str, tasks: list[TaskSpec]) -> str:
+def _history_scope(repo_id: str, extra_tasks: list[TaskSpec] | None) -> str:
+    """Scope of the duration history: a run with extra tasks is other work than one without.
+
+    The scope stands in for the repository, so it separates entries kept by label as well.
+    """
+    return "+".join([repo_id, *sorted(t.key for t in extra_tasks or [])])
+
+
+def _content_key(
+    expected_tree: str,
+    runner_files: str,
+    rel_dir: str,
+    tpol: TargetPolicy,
+    prepare_cmd: list[str] | None,
+    tasks: list[TaskSpec],
+) -> str:
+    """Hash every input of a remote run, so only an identical one is reused or re-attached."""
     payload = json.dumps(
-        {"tree": expected_tree, "tasks": [t.model_dump() for t in tasks]},
+        {
+            "tree": expected_tree,
+            "runner_files": runner_files,
+            "dir": rel_dir,
+            "backend": tpol.backend,
+            "prepare_cmd": prepare_cmd,
+            # They name the runner image, or the definition file that does
+            "options": tpol.options,
+            "tasks": [t.model_dump() for t in tasks],
+        },
         sort_keys=True,
+        default=str,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
@@ -338,6 +375,46 @@ def _split_order(
     return [next(ranked) if name in shares else name for name in candidates]
 
 
+def _check_names(
+    policy: BurstPolicy,
+    route_name: str | None,
+    target_override: str | None,
+    broken_reason: str | None,
+) -> None:
+    """Refuse a target or route name the policy does not define."""
+    configured = ", ".join(policy.targets) or "none"
+    if target_override is not None and target_override not in policy.targets:
+        raise UsageError(f"unknown target '{target_override}' (configured: {configured})")
+    # A broken policy layer can hide the routes it adds, and such a run stays local anyway
+    if broken_reason:
+        return
+    name = route_name or policy.default_route
+    route = policy.routes.get(name)
+    if route is None:
+        # Targets need no `routes` section: the route "default" then takes them all
+        if name == "default":
+            return
+        available = ", ".join(policy.routes) or "none"
+        raise UsageError(f"unknown route '{name}' (configured: {available})")
+    if target_override is None:
+        for entry in route.prefer:
+            if entry not in policy.targets:
+                raise UsageError(
+                    f"unknown target '{entry}' in route '{name}' (configured: {configured})"
+                )
+
+
+def _check_extra_tasks(extra_tasks: list[TaskSpec], custom_definition: Path | None) -> None:
+    """Refuse extra tasks whose results could not all enter the verdict."""
+    if extra_tasks and custom_definition is not None:
+        raise UsageError("--definition runs its own tasks, so it takes no --extra-task")
+    seen = {"run"}
+    for task in extra_tasks:
+        if task.key in seen:
+            raise UsageError(f"task key '{task.key}' is taken; every task needs a key of its own")
+        seen.add(task.key)
+
+
 def decide_route(
     *,
     policy: BurstPolicy,
@@ -361,8 +438,13 @@ def decide_route(
     env: dict[str, str] | None = None,
     backend_loader: Callable[[str], BurstBackend] = load_backend,
 ) -> RouteDecision:
-    """Decide whether to run locally or burst to a remote target, with a 1-line reason."""
+    """Decide whether to run locally or burst to a remote target, with a 1-line reason.
+
+    Raises:
+        UsageError: If the policy does not define the named target or route.
+    """
     e = env if env is not None else dict(os.environ)
+    _check_names(policy, route_name, target_override, broken_reason)
     if broken_reason:
         return RouteDecision(place="local", reason=broken_reason)
 
@@ -377,9 +459,10 @@ def decide_route(
         reason = "caller asked for local" if mode_override == "never" else "mode=never"
         return RouteDecision(place="local", reason=reason)
 
+    history_id = _history_scope(repo_id, extra_tasks)
     expected_local_s = read_expected_seconds(
         cache_dir,
-        repo_id,
+        history_id,
         cmd,
         "local",
         label=label,
@@ -433,7 +516,7 @@ def decide_route(
     expected_remote_s = (
         read_expected_seconds(
             cache_dir,
-            repo_id,
+            history_id,
             cmd,
             "remote",
             label=label,
@@ -444,10 +527,7 @@ def decide_route(
     )
 
     for name in candidate_names:
-        tpol = policy.targets.get(name)
-        if tpol is None:
-            rejection_reasons.append(f"{name}: unknown target")
-            continue
+        tpol = policy.targets[name]
         if tpol.opt_in and target_override != name:
             rejection_reasons.append(f"{name}: opt_in (pass --target {name})")
             continue
@@ -700,6 +780,67 @@ def _run_local_with_cancel(
     return returncode
 
 
+def _start_task_section(log_path: Path, key: str, quiet: bool) -> None:
+    """Head the output of a further task, on a line of its own."""
+    text = f"── {key} task ──\n"
+    logged = log_path.read_bytes() if log_path.is_file() else b""
+    if logged and not logged.endswith(b"\n"):
+        text = f"\n{text}"
+    with log_path.open("a", encoding="utf-8") as lf:
+        lf.write(text)
+    if not quiet:
+        _write_std("stdout", text)
+
+
+def _run_local_tasks(
+    tasks: list[TaskSpec],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_path: Path,
+    run_id: str,
+    cache_dir: Path,
+    signals: CancelSignals,
+    quiet: bool,
+    err: Callable[[str], None],
+    on_progress: Callable[[dict[str, Any]], None],
+) -> int:
+    """Run every task one after another in the slots of the run, and judge them together.
+
+    A cancel ends the remaining tasks and returns `79`.
+    """
+    codes: list[int | None] = []
+    by_task: dict[str, dict[str, Any]] = {}
+
+    def _progress(key: str, data: dict[str, Any]) -> None:
+        by_task[key] = data
+        on_progress({"tasks": dict(by_task)} if len(tasks) > 1 else data)
+
+    def _cancel_requested() -> bool:
+        return signals.received or read_cancel_mark(cache_dir, run_id) is not None
+
+    for index, task in enumerate(tasks):
+        # A cancelled run heads no section; the call below reports the cancel and starts nothing.
+        if index and not _cancel_requested():
+            _start_task_section(log_path, task.key, quiet)
+        code = _run_local_with_cancel(
+            task.cmd,
+            cwd=cwd,
+            env={**env, **task.env},
+            log_path=log_path,
+            run_id=run_id,
+            cache_dir=cache_dir,
+            signals=signals,
+            quiet=quiet,
+            err=err,
+            on_progress=partial(_progress, task.key),
+        )
+        if code == CANCELLED_EXIT and _cancel_requested():
+            return CANCELLED_EXIT
+        codes.append(code)
+    return verdict_of(codes)
+
+
 def execute_burst(
     *,
     cmd: list[str],
@@ -737,7 +878,11 @@ def execute_burst(
     write_err: Callable[[str], None] | None = None,
     write_out: Callable[[str], None] | None = None,
 ) -> tuple[int, RouteDecision]:
-    """Route and execute `cmd` locally (under flock slots) or on a remote BurstBackend."""
+    """Route and execute `cmd` and every extra task, locally or on a remote BurstBackend.
+
+    An unknown target or route, and extra tasks no verdict could cover, return exit `2` before
+    anything runs.
+    """
     e = env if env is not None else dict(os.environ)
     if extra_env:
         e = {**e, **extra_env}
@@ -753,29 +898,38 @@ def execute_burst(
         repo_id = compute_repo_id(repo_root)
 
     run_label = label or (cmd[0] if cmd else "run")
+    history_id = _history_scope(repo_id, extra_tasks)
     effective_task_id = task_id or e.get("DOP_TASK_ID") or e.get("BUILD_UNIT") or None
     branch = _current_branch(repo_root)
 
-    decision = decide_route(
-        policy=policy,
-        cmd=cmd,
-        repo_id=repo_id,
-        cache_dir=cache,
-        cwd=repo_root,
-        extra_tasks=extra_tasks,
-        mode_override=mode_override,
-        target_override=target_override,
-        route_name=route_name,
-        cpus_override=cpus_override,
-        memory_override=memory_override,
-        timeout_minutes_override=timeout_minutes_override,
-        workers_needed=workers_needed,
-        files_count=files_count,
-        label=run_label,
-        broken_reason=broken_reason,
-        env=e,
-        backend_loader=backend_loader,
-    )
+    if extra_env and extra_tasks:
+        extra_tasks = [t.model_copy(update={"env": {**extra_env, **t.env}}) for t in extra_tasks]
+
+    try:
+        _check_extra_tasks(extra_tasks or [], custom_definition)
+        decision = decide_route(
+            policy=policy,
+            cmd=cmd,
+            repo_id=repo_id,
+            cache_dir=cache,
+            cwd=repo_root,
+            extra_tasks=extra_tasks,
+            mode_override=mode_override,
+            target_override=target_override,
+            route_name=route_name,
+            cpus_override=cpus_override,
+            memory_override=memory_override,
+            timeout_minutes_override=timeout_minutes_override,
+            workers_needed=workers_needed,
+            files_count=files_count,
+            label=run_label,
+            broken_reason=broken_reason,
+            env=e,
+            backend_loader=backend_loader,
+        )
+    except UsageError as exc:
+        err(f"burst: {exc}\n")
+        return USAGE_EXIT, RouteDecision(place="local", reason=str(exc))
 
     cmd_preview = " ".join(cmd[:4]) + (" …" if len(cmd) > 4 else "")
     dest_label = decision.target_name if decision.place == "remote" else "local"
@@ -914,7 +1068,7 @@ def execute_burst(
 
         try:
             expected_local_s = read_expected_seconds(
-                cache, repo_id, cmd, "local", label=run_label, files_count=files_count
+                cache, history_id, cmd, "local", label=run_label, files_count=files_count
             )
             if not ignore_slots:
                 try:
@@ -982,8 +1136,8 @@ def execute_burst(
                     _forward_progress(data)
 
                 started = time.monotonic()
-                rc = _run_local_with_cancel(
-                    cmd,
+                rc = _run_local_tasks(
+                    [TaskSpec(cmd=cmd), *(extra_tasks or [])],
                     cwd=cwd,
                     env=e,
                     log_path=persistent_log,
@@ -998,7 +1152,7 @@ def execute_burst(
                 if rc == 0:
                     record_wall_seconds(
                         cache,
-                        repo_id,
+                        history_id,
                         cmd,
                         "local",
                         wall,
@@ -1183,12 +1337,28 @@ def execute_burst(
             phase="bundling",
             group=group,
             expected_seconds=read_expected_seconds(
-                cache, repo_id, cmd, "remote", label=run_label, files_count=files_count
+                cache, history_id, cmd, "remote", label=run_label, files_count=files_count
             ),
         )
         remote_note_path = register_active_run(cache, remote_note)
         bundle = create_workspace_bundle(repo_root, bundle_dir)
-        ckey = _content_key(bundle.expected_tree, all_tasks)
+        # A runner starts in the root of the bundle; the tasks belong where the caller stands
+        rel_dir = cwd.resolve().relative_to(repo_root).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        all_tasks = [
+            t.model_copy(update={"cmd": in_directory(t.cmd, rel_dir)}) for t in all_tasks
+        ]
+        raw_prepare = tpol.options.get("prepare_cmd")
+        prepare_cmd = (
+            [str(p) for p in raw_prepare] if isinstance(raw_prepare, list) and raw_prepare else None
+        )
+        definition = tpol.options.get("definition")
+        runner_files = digest_runner_files(
+            repo_root, None if definition is None else str(definition)
+        )
+        ckey = _content_key(
+            bundle.expected_tree, runner_files, rel_dir, tpol, prepare_cmd, all_tasks
+        )
         facts.update(tree=bundle.expected_tree, cpus=cpus, memory_gib=mem)
 
         if not fresh and custom_definition is None and not signals.received:
@@ -1213,11 +1383,6 @@ def execute_burst(
         if custom_definition is not None:
             target_cfg["custom_definition"] = str(custom_definition.resolve())
             target_cfg["definition_init"] = list(definition_init or [])
-
-        raw_prepare = tpol.options.get("prepare_cmd")
-        prepare_cmd = (
-            [str(p) for p in raw_prepare] if isinstance(raw_prepare, list) and raw_prepare else None
-        )
 
         resumed = (
             None
@@ -1492,7 +1657,7 @@ def execute_burst(
             with suppress(OSError):
                 record_wall_seconds(
                     cache,
-                    repo_id,
+                    history_id,
                     cmd,
                     "remote",
                     wall_seconds,

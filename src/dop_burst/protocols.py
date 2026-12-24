@@ -22,7 +22,11 @@ RUN_RESERVE_SECONDS = 1800
 
 
 class TaskSpec(BaseModel):
-    """One command task executed inside a burst job."""
+    """One command task executed inside a burst job.
+
+    A backend starts `cmd` in the root of the unpacked workspace. For a call from a subdirectory,
+    `cmd` is a POSIX `sh` script that changes into it first.
+    """
 
     model_config = ConfigDict(extra="forbid")
 

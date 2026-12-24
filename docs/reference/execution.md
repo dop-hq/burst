@@ -35,6 +35,14 @@ The real repository index and working tree remain completely untouched.
 - Core reads the `tree.txt` of every task again after the run: a mismatch exits `78`, and so does a missing or empty `tree.txt`, whatever the command reported.
 - A `--definition` run builds its own workspace and carries no tree check.
 
+## Working directory
+
+A command runs in the directory it was started in, relative to the repository root, on every route.
+The bundle always holds the whole working tree, and a backend starts each task in its root.
+For a call from a subdirectory, core sends every task as a small `sh` script that changes into that directory and then replaces itself with the command, so the runner needs a POSIX `sh`.
+A directory the bundle lacks, such as an empty or git-ignored one, exits `78` without running the command.
+`prepare_cmd` runs in the repository root, and the tasks of a `--definition` run where the definition puts them.
+
 ## Artifacts
 
 Core fetches artifacts into a directory of the run under `~/.cache/dop/burst/logs/<run-id>/artifacts` and takes the verdict from there only.
@@ -75,10 +83,15 @@ The command's output is still drained into the log, a remote run is polled to it
 
 ## Crash re-attachment
 
-Right after `backend.start()` returns, `runner.py` saves `BurstHandle` and a content key (`sha256` of `expected_tree` plus `tasks`) under `~/.cache/dop/burst/remote-records/<run-id>.json`.
+Right after `backend.start()` returns, `runner.py` saves `BurstHandle` and a content key under `~/.cache/dop/burst/remote-records/<run-id>.json`.
+The content key is a `sha256` over `expected_tree`, the directory relative to the repository root, the tasks, the target's `backend`, `prepare_cmd`, and the target's `options`, which name the runner image or the definition file that does.
+It also covers the content of every file under `.rwx` and of the file `options.definition` names, which `expected_tree` may not hold.
+Files under `.rwx` whose names start with `.dop-burst-` are the temporary copies of a launch and do not count.
 Every ending of the run closes that record: a verdict, a cancel, a tree mismatch, a run given up, and a run `dop-burst` itself fails on, whose execution it cancels.
 Every ending also books the cost in the ledger, from the provider's measurement or else from the estimate for the time since the start.
-A record stays open only when `dop-burst` is killed outright, and a call over the exact same workspace and tasks within 60 minutes then re-attaches to that execution instead of paying for a second run.
+A record stays open only when `dop-burst` is killed outright, and a restarted call with the same content key on the same target within 60 minutes then re-attaches to that execution instead of paying for a second run.
+A call whose execution has finished with a verdict within that time reuses its result, unless `--fresh` is passed.
+An image rebuilt under the same tag leaves the content key as it is, so pass `--fresh` after `--sync-image`.
 After a cancel or a tree mismatch the same call starts a new execution.
 
 ## Cancellation
@@ -96,8 +109,15 @@ A caller that signals a run and kills it 10 seconds later, as `dop flow` does, h
 
 ## Split tasks and `dop flow` cost export
 
-Passing `--extra-task key:cpus:cmd` launches additional parallel tasks alongside the primary `run` task.
-Task `0` unpacks artifacts directly into the destination directory; each secondary task unpacks into `task-<key>/` and appends its full `log.txt` behind `── <key> task ──`.
+Passing `--extra-task key:cpus:cmd` adds tasks to the primary `run` task, and the verdict covers all of them wherever the run is routed.
+Every task receives the `--env` variables.
+Each task needs a key of its own other than `run`, and a `--definition` run takes no `--extra-task`; a call that breaks either rule exits `2`.
+
+A remote run starts the tasks side by side.
+A local run starts them one after another in the worker slots of the run, so a failed task does not stop the next one, while a cancelled run starts no further task.
+Their output follows the primary output behind `── <key> task ──`.
+
+On a remote run, task `0` unpacks artifacts directly into the destination directory; each secondary task unpacks into `task-<key>/` and appends its full `log.txt` behind `── <key> task ──`.
 Multi-task verdicts use `verdict_of`: the first non-zero task exit wins, `0` requires every task's own `run.json` to report `0`, and any missing task verdict exits `78`.
 A `--definition` run has no `run.json`, so each of its tasks takes the verdict from its exit line.
 
@@ -119,7 +139,7 @@ A nested `dop-burst` call passes its progress on to the run around it.
 |---|---|
 | `0` | command (and every split task) exited `0` and, without `--definition`, verified `tree.txt` |
 | `<n>` | command exited with non-zero status `<n>` (red test or build failure) |
-| `78` | infrastructure, auth, missing-artifact, or `tree.txt` mismatch error (`REMOTE_FAILED_EXIT`) |
+| `78` | infrastructure, auth, missing-artifact, missing-directory, or `tree.txt` mismatch error (`REMOTE_FAILED_EXIT`) |
 | `79` | cancelled by operator (`SIGINT`, `SIGTERM`, `SIGHUP`, `--cancel`) (`CANCELLED_EXIT`) |
 | `124` | task exceeded its configured timeout (`TIMEOUT_EXIT`) |
-| `2` | invalid CLI arguments or unknown target |
+| `2` | invalid CLI arguments, unknown target or route, or a refused `--extra-task`; nothing ran |

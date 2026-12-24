@@ -16,7 +16,7 @@ Configure your targets (for example `project`, `region`, and `bucket` for GCP) i
 
 - `under_minutes`: expected local wall time in minutes below which `when-busy` runs stay local (default `3.0`).
 - `local_workers`: total local worker slot budget on this machine (default `5`).
-- `default_route`: route key used when `--route` is omitted (default `"default"`).
+- `default_route`: route key used when `--route` is omitted (default `"default"`); any other value names an entry under `routes`.
 - `default_profile`: profile name active when no profile is stored or set by environment (optional).
 - `profiles`: mapping of profile name to partial overrides for `under_minutes`, `local_workers`, `default_route`, `cpus`, `memory_gib`, `limits`, `routes`, `parts`, `workers`, `small_below`, and `small_least`.
 - `parts`: default mapping of `<kind>:<part>` to `"local"` or `"remote"`.
@@ -36,7 +36,7 @@ Configure your targets (for example `project`, `region`, and `bucket` for GCP) i
 - `timeout_minutes`: default remote task timeout in minutes (default `30`).
 - `allowed_origins`: list of permitted git `origin` URLs or `["*"]` (default `[]`, meaning unrestricted).
 - `limits`: spend cap object under `#limits` below.
-- `options`: backend-specific key-value map (`project`, `region`, `bucket`, `repo`, `image_tag`, `definition`, `rwx_bin`).
+- `options`: backend-specific key-value map (`project`, `region`, `bucket`, `repo`, `image_tag`, `definition`, `rwx_bin`); any change to it starts a new remote run instead of reusing an earlier one.
 
 ## Limits (`limits`)
 
@@ -45,11 +45,21 @@ Configure your targets (for example `project`, `region`, and `bucket` for GCP) i
 - `month_usd`: maximum UTC calendar month spend in USD (default `35.0`).
 
 Setting any limit to `0` disables remote execution on that target immediately.
+A limit is a finite number of at least `0`; `.nan` and `.inf` make the policy invalid, and `--set-override` refuses them with exit `2`.
 
 ## Routes (`burst.routes.<name>`)
 
 - `mode`: `"always"`, `"when-busy"`, or `"never"` (default `"when-busy"`).
-- `prefer`: ordered list of target names to try before falling back to local execution (default `[]`).
+- `prefer`: ordered list of target names to try before falling back to local execution (default `[]`, which tries every target).
+
+Every name in `prefer` is a key of `targets`; an unknown one exits `2`.
+
+## Runtime state
+
+`--set-profile`, `--next-profile`, and `--set-override` persist their choice in `policy-state.json` in the cache directory.
+When that file or one of its overrides cannot be read, every run stays local and names the file on its route line, because a lost override could have lowered a limit.
+`--set-profile`, `--next-profile`, `--set-override`, and `--unset-override` then exit `2` and leave the file as it is.
+`--reset-policy` removes it.
 
 ## Environment overrides
 
@@ -62,6 +72,8 @@ Setting any limit to `0` disables remote execution on that target immediately.
 - `DOP_BURST_MONTHLY_USD`: overrides `limits.month_usd` across all targets for the call.
 - `DOP_BURST_FRESH=1`: skips finished remote content-key reuse for the current invocation.
 - `DOP_BURST_CACHE_DIR`: overrides `~/.cache/dop/burst` for active runs, slot locks, policy state, history, and `cost.jsonl`.
+
+A spend variable that is not a finite number of at least `0` prints a policy warning and leaves the policy limit in force.
 
 ## Example
 

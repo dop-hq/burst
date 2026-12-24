@@ -8,8 +8,13 @@ The router evaluates overrides, duration history, local worker availability, ori
 
 ```mermaid
 flowchart TD
-    START["dop-burst cmd"] --> ENV{"DOP_BURST=0 or mode=never?"}
-    ENV -->|yes| LOC["Run locally"]
+    START["dop-burst cmd"] --> BROKEN{"policy state and profile readable?"}
+    BROKEN -->|"no, --target unknown"| USAGE["Exit 2"]
+    BROKEN -->|"no, otherwise"| LOC["Run locally"]
+    BROKEN -->|yes| KNOWN{"target, route and prefer entries known?"}
+    KNOWN -->|no| USAGE
+    KNOWN -->|yes| ENV{"DOP_BURST=0 or mode=never?"}
+    ENV -->|yes| LOC
     ENV -->|no| UNDER{"when-busy and expected < under_minutes?"}
     UNDER -->|yes| LOC
     UNDER -->|no| SLOTS{"when-busy and local workers free?"}
@@ -24,6 +29,7 @@ flowchart TD
 
 1. If `DOP_BURST=0` or the effective mode is `never` (`--local`), the command runs locally.
 2. Under `when-busy`, if `history.json` holds a prior local duration below `under_minutes`, the command stays local so short runs avoid remote overhead.
+   A call with `--extra-task` has a history of its own, apart from the command without it.
 3. Under `when-busy`, if at least `workers_needed` local slots are free out of `local_workers`, the command runs locally.
 4. Otherwise, routing walks `route.prefer` (or the single `--target` override) and picks the first target that passes every guard:
    - `opt_in`: an `opt_in: true` target is skipped in automatic routes unless selected explicitly with `--target <name>`.
@@ -31,6 +37,17 @@ flowchart TD
    - `read_billed_cost`: when a backend implements external billing lookup, any CLI or parse failure rejects that target fail-closed instead of assuming `$0.00`.
    - Cost brake: `spent + in_flight_usd + estimated_cost_usd` must stay within `day_usd`, `week_usd`, and `month_usd`.
 5. When no target qualifies, `dop-burst` falls back to local execution and prints every rejection reason on the route line.
+
+A local run executes the command and every `--extra-task` in the directory it was started in.
+
+## Unknown names and unreadable state
+
+A call that names a target or route the effective policy does not define exits `2` before anything runs, `--local` and `--dry-run` included.
+The same holds for an unknown name in the `prefer` list of the selected route and for an unknown `default_route`.
+The route `default` needs no entry under `routes`; without one, every target is a candidate.
+
+An unreadable `policy-state.json` or an unknown profile keeps the run local, and the route line says why.
+Such a layer can define routes, so route names and `prefer` entries are then left unchecked, and only an unknown `--target` exits `2`.
 
 ## Split
 

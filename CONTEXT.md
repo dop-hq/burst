@@ -62,8 +62,8 @@ If the remote task stays open past the grace window (for example because an esca
 The persistent reference (`BurstHandle`, saved in `remote.json` with a content key) to a started remote execution, enabling crash re-attachment instead of paying for a duplicate run.
 
 **Split task**:
-An additional parallel task (`--extra-task`) executed alongside the primary `run` task in one burst job (such as `e2e` beside `run`).
-A split job is green only when every task brings home its own `run.json` with `exit_code == 0`.
+An additional task (`--extra-task`) executed besides the primary `run` task (such as `e2e` beside `run`): side by side in one burst job on a remote target, one after another on the local route.
+A split run is green only when every task ends with `0`; a remote one takes that from each task's own `run.json`.
 
 ### Plugins
 

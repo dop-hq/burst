@@ -376,6 +376,33 @@ def test_multi_task_split_verdict_never_false_green(
     assert code_missing == REMOTE_FAILED_EXIT
 
 
+def test_every_task_of_a_run_from_a_subdirectory_runs_there(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rwx_bin, state_dir = create_fake_rwx(tmp_path)
+    monkeypatch.setenv("FAKE_RWX_STATE_DIR", str(state_dir))
+    repo = tmp_path / "repo-sub"
+    _init_repo(repo)
+    sub = repo / "it's a sub dir"
+    sub.mkdir()
+    (sub / "here.txt").write_text("x\n", encoding="utf-8")
+    check = [sys.executable, "-c", "import pathlib; assert pathlib.Path('here.txt').is_file()"]
+
+    code, _ = execute_burst(
+        cmd=check,
+        cwd=sub,
+        policy=_rwx_policy(rwx_bin),
+        extra_tasks=[TaskSpec(key="e2e", cpus=8, cmd=check)],
+        poll_interval_seconds=0.1,
+        cache_dir=tmp_path / "cache",
+        backend_loader=lambda _: RwxBurstBackend(),
+        quiet=True,
+    )
+
+    assert code == 0
+
+
 def test_a_task_beside_another_reports_its_progress_and_the_run_is_named_by_its_label(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
