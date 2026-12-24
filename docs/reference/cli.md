@@ -30,7 +30,7 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--task-id <id>`: task or unit ID associated with the run (defaults to `DOP_TASK_ID` or `BUILD_UNIT`).
 - `--commit-run`: mark the active run note as a detached commit run.
 - `--fresh`: skip finished remote content-key reuse.
-- `--env <KEY=VAL>`: pass an environment variable to the command (repeatable).
+- `--env <KEY=VAL>`: pass an environment variable to the command (repeatable); its value is [visible outside the command](#where-env-values-become-visible), so keep secrets out of it.
 - `--extra-task <key:cpus:cmd>`: run an additional task besides `run`, side by side on a remote target and one after another locally (repeatable, for example `--extra-task "e2e:8:pnpm e2e"`); see [Execution](execution.md#split-tasks-and-dop-flow-cost-export).
 - `--definition <path>`: wrap and run an arbitrary `.rwx` YAML definition with timeout, cleanup, watchdog, and cost brake.
 - `--init <k=v>`: pass an `--init` parameter to `--definition` (repeatable).
@@ -40,9 +40,24 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--quiet` / `-q`: suppress live remote stdout echo while still writing `log.txt`.
 - `--json`: emit machine-readable JSON for `--dry-run`, `--status`, or `--cost`.
 
+## Where `--env` values become visible
+
+A value passed with `--env` is plain text in these places:
+
+- The argument list of the `dop-burst` process, which `ps` shows to other local users, and your shell history.
+- The environment of the command, and whatever the command prints into `log.txt` or its artifacts.
+- `rwx`: the arguments of the local `rwx run` process and the `--init` parameters RWX keeps with the run.
+  `--definition` runs take their values from `--init` and ignore `--env`.
+- `gcp` and `gcp-spot`: `runs/<run id>/input/job.json` in the burst bucket, until the 3-day lifecycle rule deletes it.
+- `isolated`: `spec.json` in the run's temporary directory, which stays after the run.
+
+Give a command its secrets through the secret store of the target environment instead.
+
 ## Management flags
 
-- `--setup`: bootstrap cloud resources for the selected backend target (`gcp` provisions bucket, Artifact Registry, service account, and default policy).
+- `--setup`: bootstrap cloud resources for the selected backend target (`gcp` provisions bucket, Artifact Registry, and service account, then prints the policy snippet to merge on `stdout`).
+  Policy files stay as they are.
+  Without a target to act on, `--setup` and `--sync-image` name what is missing and exit `2`.
 - `--sync-image`: build and push the runner base image (`--dockerfile <path>` supplies a custom Dockerfile).
 - `--status`: list live local and remote burst runs (`--history` appends finished runs and `--json` outputs `{"runs": [...]}` for `pult`).
 - `--status --watch`: stream one JSON snapshot per line at once, after every change, and every 5 seconds (`runs`, `policy`, `host`), until the reader closes the pipe.

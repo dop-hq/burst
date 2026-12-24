@@ -145,19 +145,80 @@ class EffectivePolicy:
     override_sources: dict[str, str] = field(default_factory=dict)
 
 
+_GIT_NETWORK_SCHEMES = frozenset({"http", "https", "ssh", "git", "git+ssh", "ssh+git"})
+_GIT_HOST = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?")
+
+
+def _split_git_origin(url: str) -> tuple[str, str, str] | None:
+    """Split a network git remote into `(scheme, host, path)`, leaving its user part out.
+
+    The scheme of the `[user@]host:path` form is `ssh`. A local path, an unknown scheme, and a
+    URL whose user part cannot be told apart from host and path give None.
+    """
+    scheme, sep, rest = url.strip().partition("://")
+    if sep:
+        scheme = scheme.lower()
+        authority, _, path = rest.partition("/")
+        host = authority.rpartition("@")[2]
+    else:
+        scheme, rest = "ssh", scheme
+        first = rest.partition("/")[0]
+        if ":" not in first:
+            return None
+        host, _, path = rest[first.rfind("@") + 1 :].partition(":")
+    # An `@` here is what an unencoded `/` in a password leaves behind, and a `?` or `#` in that
+    # password must not cut it off before this check.
+    if scheme not in _GIT_NETWORK_SCHEMES or "@" in path:
+        return None
+    path = path.partition("?")[0].partition("#")[0].strip("/")
+    # The path goes into RWX definitions, which expand `${{ ... }}`.
+    if not path or " " in path or not path.isprintable() or "${{" in path:
+        return None
+    if not _GIT_HOST.fullmatch(host):
+        return None
+    return scheme, host, path
+
+
+def https_clone_url(url: str) -> str | None:
+    """Rewrite a git remote as an HTTPS clone URL that carries no user name or token.
+
+    Args:
+        url: A remote as `git remote get-url` prints it.
+
+    Returns:
+        `https://<host>/<path>`, or None when `url` names no network remote that can be read
+        without doubt, such as a local path.
+    """
+    parts = _split_git_origin(url)
+    if parts is None:
+        return None
+    scheme, host, path = parts
+    # The port of an SSH remote says nothing about the port HTTPS listens on.
+    if scheme not in ("http", "https"):
+        host = re.sub(r":[0-9]+$", "", host)
+    return f"https://{host}/{path}"
+
+
 def normalize_git_origin(url: str) -> str:
     """Normalize SSH/HTTPS git remote URLs to `<host>/<path>` (lowercase, no `.git`)."""
     cleaned = url.strip().rstrip("/")
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
     cleaned = cleaned.rstrip("/")
-    m = re.match(r"^(?:ssh://)?[^/@]+@([^:/]+)[:/](.+)$", cleaned)
-    if m:
-        return f"{m.group(1)}/{m.group(2)}".lower()
-    m = re.match(r"^https?://(?:[^/@]+@)?([^/]+)/(.+)$", cleaned)
-    if m:
-        return f"{m.group(1)}/{m.group(2)}".lower()
+    # An entry such as `host:3000/me/repo` carries a port, not an SSH path.
+    if "://" in cleaned or "@" in cleaned:
+        parts = _split_git_origin(cleaned)
+        if parts is not None:
+            return f"{parts[1]}/{parts[2]}".lower()
     return cleaned.lower()
+
+
+def _printable_origin(url: str) -> str:
+    """Name a git remote in a message without any user name or token in it."""
+    parts = _split_git_origin(url)
+    if parts is not None:
+        return f"{parts[1]}/{parts[2]}"
+    return "(unreadable URL)" if "@" in url else url
 
 
 def check_allowed_origin(cwd: Path, allowed: Sequence[str]) -> tuple[bool, str | None]:
@@ -178,7 +239,7 @@ def check_allowed_origin(cwd: Path, allowed: Sequence[str]) -> tuple[bool, str |
     allowed_norm = {normalize_git_origin(entry) for entry in allowed}
     if norm in allowed_norm:
         return True, None
-    return False, f"origin {raw} not in allowed_origins"
+    return False, f"origin {_printable_origin(raw)} not in allowed_origins"
 
 
 def default_burst_policy() -> BurstPolicy:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from fake_rwx import create_fake_rwx
 
 from dop_burst.bundle import create_workspace_bundle
@@ -28,6 +29,7 @@ from dop_burst.testing import BACKEND_CONTRACT_CHECKS
 from dop_burst_rwx import backend as rwx_backend
 from dop_burst_rwx.backend import RwxBurstBackend
 from dop_burst_rwx.billing import read_rwx_billing
+from dop_burst_rwx.definition import generate_default_ci_yml
 from dop_burst_rwx.sizing import (
     RWX_MIN_BILLED_SECONDS,
     USD_PER_VCPU_SECOND_CO,
@@ -114,6 +116,8 @@ def test_rwx_backend_passes_full_contract_kit(
     cfg: dict[str, object] = {
         "rwx_bin": str(rwx_bin),
         "skip_billing_api": True,
+        # The kit's sample repos have no `origin`.
+        "repository": "https://github.com/example/repo.git",
     }
     if name in repo_map:
         cfg["cwd"] = str(repo_map[name])
@@ -646,3 +650,87 @@ def test_rwx_launch_and_cancel_survive_a_signal_to_the_callers_group(
     while not (tmp_path / "cancelled").exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert (tmp_path / "cancelled").exists()
+
+
+def test_default_definition_keeps_the_repository_url_one_scalar() -> None:
+    url = "https://github.com/me/repo\n  - key: pwn\n    run: id"
+
+    doc = yaml.safe_load(generate_default_ci_yml(url))
+
+    assert [task["key"] for task in doc["tasks"]] == ["code", "run", "e2e"]
+    assert doc["tasks"][0]["with"]["repository"] == url
+
+
+def _start_recording_rwx(
+    repo: Path, tmp_path: Path, options: dict[str, str] | None = None
+) -> tuple[list[str], str]:
+    """Start a run against a stand-in `rwx`; return its argument list and the definition."""
+    seen = tmp_path / "seen"
+    stub = tmp_path / "rwx-stub"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, shutil, sys\n"
+        f"seen = pathlib.Path({str(seen)!r})\n"
+        "seen.mkdir()\n"
+        "(seen / 'argv.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "shutil.copy(sys.argv[2], seen / 'definition.yml')\n"
+        "print(json.dumps({'RunID': 'r1'}))\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    req = BurstJobRequest(
+        run_id="origin-run",
+        title="origin",
+        bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+        tasks=[TaskSpec(cmd=["true"])],
+        target_config={"rwx_bin": str(stub), "cwd": str(repo), **(options or {})},
+    )
+    RwxBurstBackend().start(req)
+    argv = json.loads((seen / "argv.json").read_text(encoding="utf-8"))
+    return argv, (seen / "definition.yml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "origin,options",
+    [
+        ("https://x-access-token:s3cr3t@github.com/me/repo.git", {}),
+        (
+            "https://github.com/me/other.git",
+            {"repository": "https://x-access-token:s3cr3t@github.com/me/repo.git"},
+        ),
+    ],
+)
+def test_definition_and_process_list_omit_the_origin_user_part(
+    tmp_path: Path, origin: str, options: dict[str, str]
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo, origin=origin)
+
+    argv, definition = _start_recording_rwx(repo, tmp_path, options)
+
+    assert yaml.safe_load(definition)["tasks"][0]["with"]["repository"] == (
+        "https://github.com/me/repo.git"
+    )
+    assert "s3cr3t" not in definition
+    assert "s3cr3t" not in " ".join(argv)
+
+
+@pytest.mark.parametrize(
+    "origin", [None, "/srv/git/repo.git", "https://user:s3/cr3t@github.com/me/repo.git"]
+)
+def test_start_without_usable_origin_stops_with_a_clear_message(
+    tmp_path: Path, origin: str | None
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    if origin is None:
+        _git(repo, "remote", "remove", "origin")
+    else:
+        _git(repo, "remote", "set-url", "origin", origin)
+
+    with pytest.raises(RuntimeError, match="no usable git origin") as raised:
+        _start_recording_rwx(repo, tmp_path)
+
+    assert "s3" not in str(raised.value)
+    assert not (tmp_path / "seen").exists()
+    assert not (repo / ".rwx").exists()

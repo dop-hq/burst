@@ -595,23 +595,46 @@ def _run_cancel(
     return 0
 
 
+_TARGET_HINT = """
+It needs a target to act on. Add one to ~/.config/dop/policy.yaml, then run it again:
+
+burst:
+  targets:
+    gcp-ultra:
+      backend: gcp
+      allowed_origins: [github.com/<owner>/<repo>]
+      options:
+        project: <gcp-project>"""
+
+
 def _run_backend_action(
     action: str,
     target_name: str | None,
     policy_path: Path | None,
     dockerfile: Path | None,
 ) -> int:
-    policy, _ = load_burst_policy(policy_path)
-    tname = target_name or (next(iter(policy.targets)) if policy.targets else None)
+    policy, path = load_burst_policy(policy_path)
+    flag = f"--{action.replace('_', '-')}"
+    tname = target_name or next(iter(policy.targets), None)
     if tname is None or tname not in policy.targets:
-        err_console.print(f"burst: unknown target '{tname}'")
+        if path is None or not path.is_file():
+            where = f" at {path}" if path is not None else ""
+            problem = f"no policy file{where}"
+        elif not policy.targets:
+            problem = f"no targets in {path}"
+        else:
+            known = ", ".join(policy.targets)
+            problem = f"unknown target '{tname}' in {path} (targets: {known})"
+        hint = "" if policy.targets else _TARGET_HINT
+        # Plain text: the console would wrap the path and read `[...]` as markup.
+        sys.stderr.write(f"burst: {flag}: {problem}{hint}\n")
         return 2
     tpol = policy.targets[tname]
     backend = load_backend(tpol.backend)
     fn = getattr(backend, action, None)
     if not callable(fn):
         err_console.print(
-            f"burst: backend '{tpol.backend}' does not support --{action.replace('_', '-')}"
+            f"burst: backend '{tpol.backend}' does not support {flag}"
         )
         return 2
     if action == "sync_image":

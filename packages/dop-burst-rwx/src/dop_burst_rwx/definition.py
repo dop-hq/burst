@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import yaml
@@ -164,7 +165,7 @@ def generate_default_ci_yml(repo_https_url: str, *, base_image: str = "ubuntu:24
         "  - key: code\n"
         "    call: git/clone 2.4.1\n"
         "    with:\n"
-        f"      repository: {repo_https_url}\n"
+        f"      repository: {json.dumps(repo_https_url)}\n"
         "      ref: ${{ init.commit-sha }}\n"
         "      github-token: ${{ github.token }}\n"
         "      preserve-git-dir: true\n"

@@ -13,6 +13,8 @@ Here is what `dop-burst` isolates today and what it does **not** isolate:
 - **GCP backend (`dop-burst-gcp`):** Local `gcloud` credentials remain on the host. Cloud Run Jobs containers run under a dedicated least-privilege service account (`dop-burst-runner@<project>.iam.gserviceaccount.com`) with bucket-scoped `roles/storage.objectAdmin` on the burst bucket and `roles/logging.logWriter` only, zero GitHub tokens in the container, and a 3-day GCS lifecycle deletion rule on `runs/`.
 - **RWX backend (`dop-burst-rwx`):** Relies on the local `rwx` CLI token and RWX's own patch upload and GitHub App access. Configure `allowed_origins` and fail-closed `day_usd`/`week_usd`/`month_usd` limits in `policy.yaml`.
 - **Isolated local backend (`dop-burst-local`):** Unpacks the workspace into a fresh temporary directory outside the repository. This isolates the working tree for contract testing, not the host filesystem or network; pair with an OS sandbox (`bwrap` or container) when confining untrusted code locally.
+- **`--env` values are not secret:** they appear in the local process list (of `dop-burst`, and of `rwx run` on RWX), in the run parameters RWX keeps, in `job.json` in the GCP burst bucket, and in the `isolated` backend's `spec.json`; see [the CLI reference](docs/reference/cli.md#where-env-values-become-visible).
+- **Credentials in `origin`:** the RWX definition and `allowed_origins` messages name the repository without the user part of the `origin` URL; a definition file of your own is uploaded as you wrote it.
 - **Tar extraction safety:** Bundle and artifact extraction validates archive members against path traversal and escaping symlinks before writing to disk.
 
 ## Reporting a vulnerability

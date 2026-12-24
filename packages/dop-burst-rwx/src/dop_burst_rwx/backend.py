@@ -24,6 +24,7 @@ from dop_burst.plugin import (
     ExternalCostReading,
     TaskOutcome,
     TaskSpec,
+    https_clone_url,
 )
 from dop_burst_rwx.billing import read_rwx_billing
 from dop_burst_rwx.definition import (
@@ -89,22 +90,27 @@ def _init_keys_for(task_key: str) -> tuple[str, str, str]:
 
 
 def _repo_https_origin(cwd: Path, target_config: Mapping[str, Any]) -> str:
+    """The HTTPS URL RWX clones: `options.repository`, else `origin`, without a user part."""
     explicit = target_config.get("repository")
     if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    proc = subprocess.run(
-        ["git", "remote", "get-url", "origin"],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return "https://github.com/example/repo.git"
-    url = proc.stdout.strip()
-    if url.startswith("git@") and ":" in url:
-        host_and_path = url[4:].replace(":", "/", 1)
-        return f"https://{host_and_path}"
+        source = explicit
+    else:
+        proc = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        source = proc.stdout if proc.returncode == 0 else ""
+    url = https_clone_url(source)
+    if url is None:
+        # The rejected value stays out of the message: it may hold a token.
+        raise RuntimeError(
+            f"no usable git origin for RWX to clone from {cwd}: point `origin` at "
+            "https://<host>/<owner>/<repo>.git, set `options.repository` on the target, "
+            "or add a definition file such as .rwx/ci.yml"
+        )
     return url
 
 
@@ -195,11 +201,11 @@ class RwxBurstBackend:
                 def_rel = str(req.target_config.get("definition", ".rwx/ci.yml"))
                 def_path = cwd / def_rel
                 if not def_path.is_file():
+                    repo_url = _repo_https_origin(cwd, req.target_config)
                     rwx_dir.mkdir(parents=True, exist_ok=True)
                     temp_def_path = (
                         rwx_dir / f"{COPY_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:6]}.yml"
                     )
-                    repo_url = _repo_https_origin(cwd, req.target_config)
                     base_img = str(req.target_config.get("base_image", "ubuntu:24.04"))
                     temp_def_path.write_text(
                         generate_default_ci_yml(repo_url, base_image=base_img),

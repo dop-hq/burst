@@ -33,7 +33,7 @@ flowchart TD
 3. Under `when-busy`, if at least `workers_needed` local slots are free out of `local_workers`, the command runs locally.
 4. Otherwise, routing walks `route.prefer` (or the single `--target` override) and picks the first target that passes every guard:
    - `opt_in`: an `opt_in: true` target is skipped in automatic routes unless selected explicitly with `--target <name>`.
-   - `allowed_origins`: when non-empty, `git remote get-url origin` (normalized across SSH and HTTPS) must match an entry before billing or upload runs.
+   - `allowed_origins`: when non-empty, `git remote get-url origin` (normalized across SSH and HTTPS) must match an entry before billing or upload runs; a rejection names the origin without its user part.
    - `read_billed_cost`: when a backend implements external billing lookup, any CLI or parse failure rejects that target fail-closed instead of assuming `$0.00`.
    - Cost brake: `spent + in_flight_usd + estimated_cost_usd` must stay within `day_usd`, `week_usd`, and `month_usd`.
 5. When no target qualifies, `dop-burst` falls back to local execution and prints every rejection reason on the route line.

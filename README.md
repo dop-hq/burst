@@ -29,7 +29,7 @@ uv sync --group docs                      # editable workspace plus docs build t
 
 ```bash
 uv run dop-burst --version
-uv run dop-burst --setup                  # provision GCP bucket, Artifact Registry, SA, and policy
+uv run dop-burst --setup                  # provision GCP bucket, Artifact Registry, SA; print the policy snippet
 uv run dop-burst --sync-image             # build and push the slim runner base image
 uv run dop-burst --dry-run -- pytest -q   # inspect route decision and cost estimate
 uv run dop-burst --when-busy -- pytest -q # local when slots are free, cloud when busy

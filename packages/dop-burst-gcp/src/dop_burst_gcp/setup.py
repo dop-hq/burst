@@ -65,15 +65,43 @@ def _run_gcloud(args: list[str], *, check: bool = True) -> subprocess.CompletedP
     return proc
 
 
+def policy_snippet(*, project: str, region: str, bucket: str, repo: str) -> str:
+    """A `burst:` section naming the provisioned resources, for the user to merge in."""
+    return (
+        "burst:\n"
+        "  targets:\n"
+        "    gcp-ultra:\n"
+        "      backend: gcp\n"
+        "      cpus: 4\n"
+        "      memory_gib: 8\n"
+        "      timeout_minutes: 30\n"
+        "      allowed_origins:\n"
+        "        - github.com/<owner>/<repo>\n"
+        "      limits:\n"
+        "        day_usd: 3.0\n"
+        "        week_usd: 10.0\n"
+        "        month_usd: 35.0\n"
+        "      options:\n"
+        f"        project: {project}\n"
+        f"        region: {region}\n"
+        f"        bucket: {bucket}\n"
+        f"        repo: {repo}\n"
+        "        image_tag: base\n"
+        "  routes:\n"
+        "    default:\n"
+        "      mode: when-busy\n"
+        "      prefer: [gcp-ultra]\n"
+    )
+
+
 def setup_gcp(
     *,
     project: str,
     region: str = "europe-west3",
     bucket: str | None = None,
     repo: str = "dop-burst",
-    policy_path: Path | None = None,
 ) -> dict[str, str]:
-    """Idempotently provision GCS bucket, Artifact Registry repo, least-privilege SA, and policy."""
+    """Idempotently provision GCS bucket, Artifact Registry repo, and least-privilege SA."""
     bucket_name = bucket or f"{project}-dop-burst"
     sa_email = runner_service_account_email(project)
 
@@ -221,37 +249,15 @@ def setup_gcp(
         ]
     )
 
-    target_policy_path = policy_path or (Path.home() / ".config" / "dop" / "policy.yaml")
-    if not target_policy_path.is_file():
-        target_policy_path.parent.mkdir(parents=True, exist_ok=True)
-        default_yaml = (
-            "burst:\n"
-            "  under_minutes: 3.0\n"
-            "  local_workers: 5\n"
-            "  default_route: default\n"
-            "  targets:\n"
-            "    gcp-ultra:\n"
-            "      backend: gcp\n"
-            "      cpus: 4\n"
-            "      memory_gib: 8\n"
-            "      timeout_minutes: 30\n"
-            "      limits:\n"
-            "        day_usd: 3.0\n"
-            "        week_usd: 10.0\n"
-            "        month_usd: 35.0\n"
-            "      options:\n"
-            f"        project: {project}\n"
-            f"        region: {region}\n"
-            f"        bucket: {bucket_name}\n"
-            f"        repo: {repo}\n"
-            "        image_tag: base\n"
-            "  routes:\n"
-            "    default:\n"
-            "      mode: when-busy\n"
-            "      prefer: [gcp-ultra]\n"
-        )
-        target_policy_path.write_text(default_yaml, encoding="utf-8")
-        sys.stderr.write(f"setup: wrote default policy to {target_policy_path}\n")
+    sys.stderr.write(
+        "setup: policy files stay as they are; "
+        "merge this into the `burst:` section of your policy.yaml:\n"
+    )
+    sys.stderr.flush()
+    sys.stdout.write(
+        policy_snippet(project=project, region=region, bucket=bucket_name, repo=repo)
+    )
+    sys.stdout.flush()
 
     sys.stderr.write(
         f"setup: ready (project={project}, region={region}, "

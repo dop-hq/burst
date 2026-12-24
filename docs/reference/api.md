@@ -38,3 +38,8 @@ Import each symbol below from `dop_burst.plugin`, never from the internal module
     options:
       members:
         - unpack_and_verify_bundle
+
+::: dop_burst.policy
+    options:
+      members:
+        - https_clone_url
