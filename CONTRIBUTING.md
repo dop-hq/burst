@@ -26,7 +26,7 @@ uv run dop-burst --cost
 Work test-first: add a failing test for the missing behaviour, then implement the change that makes it pass.
 
 A test reads only the repo's tracked files and never the host's config, cache, or live cloud credentials.
-List shipped files with `tracked("docs/*.md")` from `tests/tracked_files.py` instead of raw working-tree globs, and rely on the autouse fixtures `_no_user_policy` and `_isolated_cache_dir` in `tests/conftest.py`; extend them whenever new host state is introduced.
+List shipped files with `tracked("docs/*.md")` from `tests/tracked_files.py` instead of raw working-tree globs, and rely on the autouse fixtures `_no_user_policy` and `_isolated_cache_dir` in the root `conftest.py`, which cover the core and backend tests; extend them whenever new host state is introduced.
 
 Run the test suite, linter, type checker, and strict docs build before opening a pull request:
 

@@ -49,7 +49,7 @@ Free local workers equal `local_workers` minus the sum of `workers` held by live
 
 ## Three-tier cost brake and ledger
 
-Every completed remote run appends one locked JSON line to `~/.cache/dop/burst/cost.jsonl` with its UTC timestamp, `run_id`, `target`, `backend`, `cost_usd`, `duration_seconds`, `cpus`, `memory_gib`, and `exit_code`.
+Every remote run that started an execution, with or without a verdict, appends one locked JSON line to `~/.cache/dop/burst/cost.jsonl` with its UTC timestamp, `run_id`, `target`, `backend`, `cost_usd`, `duration_seconds`, `cpus`, `memory_gib`, and `exit_code`.
 
 - `day_usd`: spend since `00:00` UTC today.
 - `week_usd`: spend over the rolling 7-day UTC window.

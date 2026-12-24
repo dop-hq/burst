@@ -196,18 +196,36 @@ def check_cancel(
     target_config: Mapping[str, Any],
     tmp_path: Path,
 ) -> None:
+    """`cancel` ends the command: it writes no more, even when it ignores `SIGTERM`.
+
+    The command writes to a file under `tmp_path`, so the runner under test must share the
+    test host's filesystem (a local runner, or a fake of a cloud one).
+    """
     repo = tmp_path / "repo-cancel"
     _init_sample_repo(repo)
     bundle = create_workspace_bundle(repo, tmp_path / "b-cancel")
+    beat = tmp_path / "cancel-beat.txt"
+    write_forever = (
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "end = time.monotonic() + 60\n"
+        "while time.monotonic() < end:\n"
+        f"    with open({str(beat)!r}, 'a') as fh:\n"
+        "        fh.write('.')\n"
+        "    time.sleep(0.05)\n"
+    )
     req = BurstJobRequest(
         run_id="contract-cancel",
         title="cancel",
         bundle=bundle,
-        tasks=[TaskSpec(cmd=[sys.executable, "-c", "import time; time.sleep(60)"])],
+        tasks=[TaskSpec(cmd=[sys.executable, "-c", write_forever])],
         target_config=dict(target_config),
     )
     handle = backend.start(req)
-    time.sleep(0.3)
+    deadline = time.monotonic() + 20.0
+    while not (beat.is_file() and beat.stat().st_size) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert beat.is_file(), "the command never started writing"
     backend.cancel(handle, target_config)
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
@@ -216,6 +234,9 @@ def check_cancel(
             break
         time.sleep(0.1)
     assert poll.done, "cancelled job did not terminate promptly"
+    written = beat.stat().st_size
+    time.sleep(1.0)
+    assert beat.stat().st_size == written, "the command still writes after cancel"
 
 
 ContractCheck = Callable[[BurstBackend, Mapping[str, Any], Path], None]

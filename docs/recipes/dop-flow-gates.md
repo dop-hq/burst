@@ -50,17 +50,21 @@ burst:
 ## 2. Call `dop-burst` from `workflow.yaml` `exec` nodes
 
 In `dop flow`, test commands remain external `exec` nodes (ADR-0001 Decision 2).
-Wrap heavy gates with `dop-burst --when-busy`:
+Wrap heavy gates with `exec dop-burst --when-busy`:
 
 ```yaml
 modules:
   gate:
     type: exec
-    cmd: "dop-burst --when-busy -- uv run pytest -q"
+    cmd: "exec dop-burst --when-busy -- uv run pytest -q"
 ```
 
 When the machine is idle, `gate` executes locally with zero cloud latency.
 When parallel lanes fill all `local_workers` slots, `gate` bursts to `gcp-ultra`, streams live output, verifies `tree.txt`, and returns the exact `pytest` exit code.
+
+Keep the `exec`: it lets `dop-burst` replace the shell that runs `cmd`, so that the caller signals `dop-burst` itself.
+Without it a shell such as `dash` stays the parent and dies on `SIGTERM` at once, and `dop flow` then kills what is left of the group, `dop-burst` included, before it has cancelled the remote execution.
+With it `dop-burst` has the caller's 10-second grace period to end the command or cancel the execution, book the cost and exit `79`.
 
 ## 3. Export remote compute cost to `dop flow`
 

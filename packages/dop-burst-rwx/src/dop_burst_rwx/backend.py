@@ -48,6 +48,8 @@ from dop_burst_rwx.sizing import (
 # A hung CLI call must not outlast the run's deadline
 QUERY_TIMEOUT_SECONDS = 60.0
 DOWNLOAD_TIMEOUT_SECONDS = 600.0
+# How long `cancel` waits for `rwx cancel`, within the 10 seconds a caller grants a cancel.
+CANCEL_WAIT_SECONDS = 8.0
 
 
 def _rwx_bin(target_config: Mapping[str, Any]) -> str:
@@ -242,6 +244,8 @@ class RwxBurstBackend:
                 capture_output=True,
                 text=True,
                 check=False,
+                # a signal to the caller's group must not cut off the report of the run's id
+                start_new_session=True,
             )
         finally:
             if temp_def_path is not None:
@@ -416,14 +420,17 @@ class RwxBurstBackend:
     ) -> None:
         rwx = _rwx_bin(target_config)
         try:
-            subprocess.run(
+            # In a session of its own the request outlives the caller's group, and a slow
+            # one is left running rather than killed.
+            proc = subprocess.Popen(
                 [rwx, "cancel", handle.execution_id],
-                capture_output=True,
-                text=True,
-                timeout=15.0,
-                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
-        except Exception:
+            proc.wait(timeout=CANCEL_WAIT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 

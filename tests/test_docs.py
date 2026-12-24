@@ -240,3 +240,15 @@ def test_text_included_into_the_site_holds_no_relative_links() -> None:
         assert start in readme and end in readme
         included = readme[readme.index(start) : readme.index(end)]
         assert "](" not in included, f"README section {name} holds a link"
+
+
+def test_recipe_gates_replace_their_shell_with_burst() -> None:
+    """A caller kills what a signal leaves running, so burst must be the process it signals."""
+    recipe = (ROOT / "docs" / "recipes" / "dop-flow-gates.md").read_text(encoding="utf-8")
+    commands = [
+        line.split("cmd:", 1)[1].strip().strip('"')
+        for line in recipe.splitlines()
+        if line.strip().startswith("cmd:") and "dop-burst" in line
+    ]
+    assert commands
+    assert all(command.startswith("exec dop-burst ") for command in commands), commands

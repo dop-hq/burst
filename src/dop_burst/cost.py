@@ -27,7 +27,7 @@ def burst_cache_dir(env: dict[str, str] | None = None) -> Path:
 
 
 class CostEntry(BaseModel):
-    """One completed remote run recorded in `cost.jsonl`."""
+    """One ended remote run recorded in `cost.jsonl`."""
 
     model_config = ConfigDict(extra="forbid")
 

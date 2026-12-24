@@ -2,6 +2,10 @@
 
 `dop-burst` ships three backend distributions under `packages/`, whose backends each implementing `BurstBackend` and passing `BACKEND_CONTRACT_CHECKS`.
 
+`cancel` ends the command so that it writes no more, and sends its request at once: the caller of `dop-burst` kills it 10 seconds after its signal.
+The `cancel` check of the contract kit lets a command that ignores `SIGTERM` write to a file and fails when the file grows after `cancel`.
+The check therefore needs a runner that shares the test host's filesystem, such as a local runner or a fake of a cloud one.
+
 ## Google Cloud Run Jobs (`gcp`, `dop-burst-gcp`)
 
 `dop-burst-gcp` executes tasks on Google Cloud Run Jobs Gen2 MicroVMs (3 to 8 second cold start, no Spot preemption, up to 8 vCPUs and 32 GiB RAM per task).
@@ -33,6 +37,7 @@ A VM takes longer to start than a Cloud Run Job (boot and image pull).
 
 `dop-burst-rwx` wraps the `rwx` CLI (`v3.38+`) with every operational safeguard learned from production runs:
 
+- **Signals:** `rwx run` and `rwx cancel` run in a session of their own, so a signal to the caller's process group leaves them to report the `RunID` and to send the cancel; `cancel` waits 8 seconds for `rwx cancel` and leaves a slower one running.
 - **No `--wait`:** launches via `rwx run <def> ... --json`, persists `RunID`/`RunURL` immediately, polls `rwx results --task <key> --json`, and reads verdicts from downloaded `.tar` artifacts (`run.json`) so red tests (`1`) never collapse with infrastructure failures (`78`).
 - **Compute-Optimized sizing:** fits requested CPUs to valid RWX sizes (`2, 4, 8, 16, 32, 64`), caps `e2e` tasks at `8` vCPUs, requests `cpus` without `memory` (`$0.000062/vCPU-s`), enforces RWX's 60-second minimum bill per task, and floors task timeouts at 10 minutes.
 - **Time limit:** the wrapper ends the command with `timeout` at the task timeout (exit `124`), and the RWX task timeout is 10 minutes longer so that artifacts are kept.
@@ -43,4 +48,5 @@ A VM takes longer to start than a Cloud Run Job (boot and image pull).
 ## Isolated local directory (`isolated`, `dop-burst-local`)
 
 `dop-burst-local` unpacks the workspace bundle into a fresh temporary directory outside the repository and runs the standard `wrapper.py` script in a subprocess.
+`cancel` signals the wrapper, which ends the command and every marked process before it exits.
 It incurs `$0.00` cost and serves as the reference implementation for `BACKEND_CONTRACT_CHECKS` and local dry runs without cloud access.

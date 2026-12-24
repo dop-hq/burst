@@ -49,7 +49,7 @@ dop-burst --setup | --sync-image | --status | --cost | --cancel <id> | --version
 - `--detail <id>`: print Markdown details and log tail for a live or finished run by `run_id`, `execution_id`, or `pid`.
 - `--remote <id>`: push a waiting local run from the slot queue to a remote backend (`--force` bypasses route, threshold, and cost guards).
 - `--cost`: display today, 7-day, month, and in-flight spend against target limits (`--json` includes `remaining_month_usd`).
-- `--cancel <id>`: cancel a live local or remote run by `run_id`, `execution_id`, or `pid` (`--cancel-branch <branch>` cancels every live run on that branch, `--reason <text>` records why).
+- `--cancel <id>`: cancel a live local or remote run by `run_id`, `execution_id`, or `pid` (`--cancel-branch <branch>` cancels every live run on that branch, `--reason <text>` records why); the cancelled run exits `79` ([Cancellation](execution.md#cancellation)).
 - `--policy-show`: display the active profile, profile comparison table, overrides, and spend (`--json` outputs structured policy JSON).
 - `--set-profile <name>`: persist the active burst profile under `~/.cache/dop/burst/policy-state.json` (`--for <minutes>` lets the default profile return by itself).
 - `--next-profile`: cycle to the next configured profile in `burst.profiles` and print the policy.

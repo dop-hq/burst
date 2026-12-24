@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -22,6 +23,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dop_burst.bundle import BundleError, compute_repo_id, create_workspace_bundle, git_toplevel
+from dop_burst.cancel import (
+    Cancelled,
+    CancelSignals,
+    end_process_group,
+    send_cancel,
+    wait_for_cancel,
+)
 from dop_burst.cost import (
     CostEntry,
     CostSummary,
@@ -524,6 +532,12 @@ def request_cancel(
     cancelled_ids: list[str] = []
     for run in matches:
         write_cancel_mark(cache_dir, run.run_id, reason=reason)
+        # The run is told first: it cancels its execution itself and ends with 79.
+        if run.pid > 0 and run.pid != os.getpid():
+            try:
+                os.kill(run.pid, signal.SIGTERM)
+            except OSError:
+                pass
         if run.mode == "remote" and run.backend and run.execution_id:
             try:
                 tpol = policy.targets.get(run.target or "") if policy is not None else None
@@ -539,11 +553,6 @@ def request_cancel(
                 )
                 backend.cancel(handle, tpol.options if tpol is not None else {})
             except Exception:
-                pass
-        if run.pid > 0 and run.pid != os.getpid():
-            try:
-                os.kill(run.pid, signal.SIGTERM)
-            except OSError:
                 pass
         cancelled_ids.append(run.run_id)
     return cancelled_ids
@@ -612,6 +621,10 @@ def _guarded(write: Callable[[str], None]) -> Callable[[str], None]:
     return _write
 
 
+def _cancel_suffix(reason: str | None) -> str:
+    return f": {reason}" if reason else ""
+
+
 def _run_local_with_cancel(
     cmd: list[str],
     *,
@@ -620,37 +633,21 @@ def _run_local_with_cancel(
     log_path: Path,
     run_id: str,
     cache_dir: Path,
+    signals: CancelSignals,
     quiet: bool,
     err: Callable[[str], None],
     on_progress: Callable[[dict[str, Any]], None],
-) -> tuple[int, str | None]:
-    """Execute a local subprocess in its own session, teeing to `log_path` with `.cancel`."""
+) -> int:
+    """Execute a local subprocess in its own session, teeing its output to `log_path`.
+
+    A cancel signal or a `.cancel` mark ends the whole process group and returns `79`.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE if not quiet else subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    cancel_reason_seen: str | None = None
 
-    def _kill_group() -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait(timeout=2.0)
+    def _cancel_requested() -> bool:
+        return signals.received or read_cancel_mark(cache_dir, run_id) is not None
 
-    def _pump() -> None:
+    def _pump(proc: subprocess.Popen[bytes]) -> None:
         assert proc.stdout is not None
         progress = ProgressFilter(on_progress)
         with log_path.open("a", encoding="utf-8", buffering=1) as lf:
@@ -663,33 +660,44 @@ def _run_local_with_cancel(
                 if not quiet:
                     _write_std("stdout", text)
 
-    pump_thread = threading.Thread(target=_pump, daemon=True)
-    pump_thread.start()
-
-    while proc.poll() is None:
-        reason = read_cancel_mark(cache_dir, run_id)
-        if reason is not None:
-            cancel_reason_seen = reason
-            _kill_group()
-            break
-        time.sleep(0.1)
-
-    pump_thread.join(timeout=3.0)
-    if proc.stdout is not None:
+    cancelled = _cancel_requested()
+    returncode = 0
+    if not cancelled:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         try:
-            proc.stdout.close()
-        except OSError:
-            pass
+            pump_thread = threading.Thread(target=_pump, args=(proc,), daemon=True)
+            pump_thread.start()
+            # The run lasts as long as anything holds the output open, and so does its cancel.
+            while proc.poll() is None or pump_thread.is_alive():
+                if _cancel_requested():
+                    cancelled = True
+                    break
+                time.sleep(0.1)
+        finally:
+            if cancelled or proc.poll() is None:
+                end_process_group(proc)
+        pump_thread.join(timeout=3.0)
+        # Closing blocks while the pump still reads, as when a detached child holds the pipe.
+        if proc.stdout is not None and not pump_thread.is_alive():
+            with suppress(OSError):
+                proc.stdout.close()
+        returncode = int(proc.returncode or 0)
 
-    if cancel_reason_seen is not None:
-        suffix = f": {cancel_reason_seen}" if cancel_reason_seen else ""
-        msg = f"burst: cancelled by operator{suffix}\n"
+    if cancelled:
+        msg = f"burst: cancelled by operator{_cancel_suffix(read_cancel_mark(cache_dir, run_id))}\n"
         with log_path.open("a", encoding="utf-8") as lf:
             lf.write(msg)
         err(msg)
-        return CANCELLED_EXIT, cancel_reason_seen
+        return CANCELLED_EXIT
 
-    return int(proc.returncode or 0), None
+    return returncode
 
 
 def execute_burst(
@@ -839,6 +847,9 @@ def execute_burst(
             ),
         )
 
+    signals = CancelSignals()
+    signals.install()
+
     if decision.place == "local":
         grant: SlotGrant | None = None
         note = ActiveRun(
@@ -864,16 +875,6 @@ def execute_burst(
         )
         local_note_path = register_active_run(cache, note)
         pushed_decision: RouteDecision | None = None
-        wait_interrupted = False
-        is_main_thread = threading.current_thread() is threading.main_thread()
-        prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
-
-        def _handle_wait_sigterm(_signum: int, _frame: Any) -> None:
-            nonlocal wait_interrupted
-            wait_interrupted = True
-
-        if is_main_thread:
-            signal.signal(signal.SIGTERM, _handle_wait_sigterm)
 
         def _on_push(force: bool) -> bool:
             nonlocal pushed_decision
@@ -928,7 +929,7 @@ def execute_burst(
                         poll_s=slot_poll_seconds,
                         expect_s=expected_local_s,
                         check_cancel=lambda: (
-                            wait_interrupted or read_cancel_mark(cache, run_id) is not None
+                            signals.received or read_cancel_mark(cache, run_id) is not None
                         ),
                         on_push_request=_on_push,
                         on_wait_log=err,
@@ -944,9 +945,8 @@ def execute_burst(
                     grant = None
                 except SlotWaitTimeout as exc:
                     cancel_reason = read_cancel_mark(cache, run_id)
-                    if cancel_reason is not None:
-                        suffix = f": {cancel_reason}" if cancel_reason else ""
-                        err(f"burst: cancelled by operator{suffix}\n")
+                    if signals.received or cancel_reason is not None:
+                        err(f"burst: cancelled by operator{_cancel_suffix(cancel_reason)}\n")
                         _record_done(
                             mode="local",
                             exit_code=CANCELLED_EXIT,
@@ -964,8 +964,6 @@ def execute_burst(
                     return SLOT_WAIT_EXIT, decision
 
             if decision.place == "local":
-                if is_main_thread and prev_sigterm is not None:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
                 run_started_at = time.time()
                 held_units = grant.units if grant is not None else 0
                 note = note.model_copy(
@@ -984,19 +982,20 @@ def execute_burst(
                     _forward_progress(data)
 
                 started = time.monotonic()
-                rc, cancel_seen = _run_local_with_cancel(
+                rc = _run_local_with_cancel(
                     cmd,
                     cwd=cwd,
                     env=e,
                     log_path=persistent_log,
                     run_id=run_id,
                     cache_dir=cache,
+                    signals=signals,
                     quiet=quiet,
                     err=err,
                     on_progress=_local_progress,
                 )
                 wall = time.monotonic() - started
-                if cancel_seen is None and rc == 0:
+                if rc == 0:
                     record_wall_seconds(
                         cache,
                         repo_id,
@@ -1019,6 +1018,7 @@ def execute_burst(
             if decision.place == "local":
                 clear_cancel_mark(cache, run_id)
                 unregister_active_run(local_note_path)
+                signals.restore()
 
     assert decision.target_name is not None
     target_name = decision.target_name
@@ -1056,30 +1056,107 @@ def execute_burst(
 
     remote_note_path: Path | None = None
     handle: BurstHandle | None = None
-    record_path: Path | None = None
-    cancelled = False
-    cancel_reason_text = ""
-    watchdog_triggered = False
+    target_cfg: dict[str, Any] = {
+        **tpol.options,
+        "target_name": decision.target_name,
+        "cwd": str(repo_root),
+    }
+    ckey = ""
+    last_poll: BurstPoll | None = None
+    settled = False
 
-    is_main_thread = threading.current_thread() is threading.main_thread()
-    prev_sigint = signal.getsignal(signal.SIGINT) if is_main_thread else None
-    prev_sigterm = signal.getsignal(signal.SIGTERM) if is_main_thread else None
-    has_sighup = hasattr(signal, "SIGHUP")
-    prev_sighup = (
-        signal.getsignal(signal.SIGHUP) if (is_main_thread and has_sighup) else None
-    )
-
-    def _on_signal(signum: int, _frame: Any) -> None:
-        nonlocal cancelled, cancel_reason_text
-        cancelled = True
-        mark_reason = read_cancel_mark(cache, run_id)
-        if mark_reason is not None:
-            cancel_reason_text = mark_reason
-        if handle is not None:
+    def _charge(
+        execution: BurstHandle, seconds: float, exit_code: int, measured: float | None
+    ) -> float:
+        cost = measured
+        if cost is None:
             try:
-                backend.cancel(handle, tpol.options)
+                cost = backend.estimate_cost_usd(all_tasks, seconds, tpol.options)
             except Exception:
-                pass
+                cost = execution.estimated_cost_usd
+        try:
+            record_cost(
+                cache,
+                CostEntry(
+                    timestamp=datetime.now(UTC).isoformat(),
+                    run_id=execution.run_id,
+                    target=target_name,
+                    backend=tpol.backend,
+                    cost_usd=round(cost, 6),
+                    duration_seconds=seconds,
+                    cpus=cpus,
+                    memory_gib=mem,
+                    exit_code=exit_code,
+                ),
+            )
+            write_exec_meta(
+                cost_usd=cost,
+                backend=tpol.backend,
+                target=target_name,
+                run_id=execution.run_id,
+                duration_seconds=seconds,
+                env=e,
+            )
+        except OSError as exc:
+            err(f"burst: warning: could not book ${cost:.4f}: {exc}\n")
+        return cost
+
+    def _settle(
+        execution: BurstHandle,
+        exit_code: int,
+        *,
+        seconds: float | None = None,
+        error: str = "",
+        artifacts: Path | None = None,
+    ) -> None:
+        """Book the cost and close the record of a started execution, however it ended."""
+        nonlocal settled
+        if settled:
+            return
+        settled = True
+        if seconds is None:
+            # The hardware ran until now, so the limits must see it.
+            seconds = round(max(0.0, time.time() - execution.started_at), 3)
+        measured = last_poll.measured_cost_usd if last_poll is not None else None
+        cost = _charge(execution, seconds, exit_code, measured)
+        try:
+            _save_remote_record(
+                cache,
+                execution,
+                ckey,
+                finished=True,
+                exit_code=exit_code,
+                artifacts_dir=artifacts,
+            )
+        except OSError as exc:
+            err(f"burst: warning: could not close the remote record: {exc}\n")
+        _record_done(
+            mode="remote",
+            exit_code=exit_code,
+            run_started_at=execution.started_at,
+            workers=0,
+            cost_usd=cost,
+            url=execution.url,
+            error=error,
+        )
+
+    def _abandon(exit_code: int, *, error: str = "") -> threading.Thread | None:
+        """End a run without a verdict; a still running execution is cancelled."""
+        if handle is None:
+            if not settled:
+                _record_done(
+                    mode="remote",
+                    exit_code=exit_code,
+                    run_started_at=called_at,
+                    workers=0,
+                    error=error,
+                )
+            return None
+        sender = None
+        if last_poll is None or not last_poll.done:
+            sender = send_cancel(backend, handle, target_cfg)
+        _settle(handle, exit_code, error=error)
+        return sender
 
     try:
         remote_note = ActiveRun(
@@ -1114,7 +1191,7 @@ def execute_burst(
         ckey = _content_key(bundle.expected_tree, all_tasks)
         facts.update(tree=bundle.expected_tree, cpus=cpus, memory_gib=mem)
 
-        if not fresh and custom_definition is None:
+        if not fresh and custom_definition is None and not signals.received:
             reused = _find_finished_record(cache, ckey, decision.target_name)
             if reused is not None:
                 prev_handle, prev_code, prev_art_dir = reused
@@ -1133,11 +1210,6 @@ def execute_burst(
                 )
                 return prev_code, decision
 
-        target_cfg: dict[str, Any] = {
-            **tpol.options,
-            "target_name": decision.target_name,
-            "cwd": str(repo_root),
-        }
         if custom_definition is not None:
             target_cfg["custom_definition"] = str(custom_definition.resolve())
             target_cfg["definition_init"] = list(definition_init or [])
@@ -1153,7 +1225,7 @@ def execute_burst(
             else _find_resumable_handle(cache, ckey, decision.target_name)
         )
         if resumed is not None:
-            handle, record_path = resumed
+            handle, _ = resumed
             err(f"burst: re-attaching to {handle.execution_id} (same workspace & command)\n")
         else:
             req = BurstJobRequest(
@@ -1166,8 +1238,11 @@ def execute_burst(
             )
             remote_note = remote_note.model_copy(update={"phase": "launching"})
             update_active_run(remote_note_path, remote_note)
+            if signals.received or read_cancel_mark(cache, run_id) is not None:
+                raise Cancelled
+            # A signal waits for `start` to name the execution, which is then cancelled.
             handle = backend.start(req)
-            record_path = _save_remote_record(cache, handle, ckey, finished=False)
+            _save_remote_record(cache, handle, ckey, finished=False)
             if handle.url:
                 err(f"burst: started {handle.execution_id} ({handle.url})\n")
 
@@ -1185,12 +1260,6 @@ def execute_burst(
             }
         )
         remote_note_path = register_active_run(cache, remote_note)
-
-        if is_main_thread:
-            signal.signal(signal.SIGINT, _on_signal)
-            signal.signal(signal.SIGTERM, _on_signal)
-            if has_sighup:
-                signal.signal(signal.SIGHUP, _on_signal)
 
         by_task: dict[str, dict[str, Any]] = {}
 
@@ -1211,7 +1280,7 @@ def execute_burst(
         exit_seen_at: dict[str, float] = {}
         exit_codes_from_log: dict[str, int] = {}
         open_lines: dict[str, str] = {}
-        last_poll = None
+        watchdog_triggered = False
         started_wall = time.monotonic()
         task_timeout = max(t.timeout_seconds for t in all_tasks)
         unreadable_polls = 0
@@ -1219,159 +1288,115 @@ def execute_burst(
         # Why the core gave up on the run; then there is no verdict, whatever it left behind
         abandoned = ""
 
-        def _charge(seconds: float, exit_code: int, measured: float | None = None) -> float:
-            cost = (
-                measured
-                if measured is not None
-                else backend.estimate_cost_usd(all_tasks, seconds, tpol.options)
-            )
-            record_cost(
-                cache,
-                CostEntry(
-                    timestamp=datetime.now(UTC).isoformat(),
-                    run_id=handle.run_id,
-                    target=target_name,
-                    backend=tpol.backend,
-                    cost_usd=round(cost, 6),
-                    duration_seconds=seconds,
-                    cpus=cpus,
-                    memory_gib=mem,
-                    exit_code=exit_code,
-                ),
-            )
-            write_exec_meta(
-                cost_usd=cost,
-                backend=tpol.backend,
-                target=target_name,
-                run_id=handle.run_id,
-                duration_seconds=seconds,
-                env=e,
-            )
-            return cost
+        def _raise_if_marked() -> None:
+            if read_cancel_mark(cache, handle.run_id) is not None:
+                raise Cancelled
 
-        while True:
-            mark_reason = read_cancel_mark(cache, handle.run_id)
-            if mark_reason is not None and not cancelled:
-                cancel_reason_text = mark_reason
-                cancelled = True
+        with signals.interruptible():
+            while True:
+                _raise_if_marked()
                 try:
-                    backend.cancel(handle, target_cfg)
-                except Exception:
-                    pass
+                    poll = backend.poll(handle, cursor, target_cfg)
+                except Exception as exc:
+                    poll = BurstPoll(
+                        done=False, poll_error=f"{type(exc).__name__}: {exc}", cursor=cursor
+                    )
+                last_poll = poll
+                cursor = dict(poll.cursor)
+                if poll.poll_error:
+                    unreadable_polls += 1
+                    last_poll_error = poll.poll_error
+                else:
+                    unreadable_polls = 0
 
-            if cancelled:
-                suffix = f": {cancel_reason_text}" if cancel_reason_text else ""
-                err(f"burst: cancelled by operator{suffix}\n")
-                # The hardware ran until now, so the limits must see it.
-                seconds = round(max(0.0, time.time() - handle.started_at), 3)
-                _record_done(
-                    mode="remote",
-                    exit_code=CANCELLED_EXIT,
-                    run_started_at=handle.started_at,
-                    workers=0,
-                    cost_usd=_charge(seconds, CANCELLED_EXIT),
-                    url=handle.url,
-                )
-                return CANCELLED_EXIT, decision
+                for tkey, chunk in poll.log_chunks.items():
+                    if not chunk:
+                        continue
+                    if tkey not in filters:
+                        filters[tkey] = ProgressFilter(partial(_remote_progress, tkey))
+                    shown = filters[tkey].feed(chunk)
+                    with local_log.open("a", encoding="utf-8") as lf:
+                        lf.write(shown)
+                    if remote_note.phase:
+                        remote_note = remote_note.model_copy(update={"phase": ""})
+                        update_active_run(remote_note_path, remote_note)
+                    if not quiet:
+                        out(shown)
+                    # A chunk may end inside a line; its start waits for the next one.
+                    *lines, open_lines[tkey] = (open_lines.get(tkey, "") + chunk).split("\n")
+                    for line in lines:
+                        parsed_code = parse_exit_line(line, handle.run_id)
+                        if parsed_code is not None:
+                            exit_codes_from_log[tkey] = parsed_code
+                            exit_seen_at.setdefault(tkey, time.monotonic())
 
-            try:
-                poll = backend.poll(handle, cursor, target_cfg)
-            except Exception as exc:
-                poll = BurstPoll(
-                    done=False, poll_error=f"{type(exc).__name__}: {exc}", cursor=cursor
-                )
-            last_poll = poll
-            cursor = dict(poll.cursor)
-            if poll.poll_error:
-                unreadable_polls += 1
-                last_poll_error = poll.poll_error
-            else:
-                unreadable_polls = 0
-
-            for tkey, chunk in poll.log_chunks.items():
-                if not chunk:
-                    continue
-                if tkey not in filters:
-                    filters[tkey] = ProgressFilter(partial(_remote_progress, tkey))
-                shown = filters[tkey].feed(chunk)
-                with local_log.open("a", encoding="utf-8") as lf:
-                    lf.write(shown)
-                if remote_note.phase:
-                    remote_note = remote_note.model_copy(update={"phase": ""})
-                    update_active_run(remote_note_path, remote_note)
-                if not quiet:
-                    out(shown)
-                # A chunk may end inside a line; its start waits for the next one.
-                *lines, open_lines[tkey] = (open_lines.get(tkey, "") + chunk).split("\n")
-                for line in lines:
-                    parsed_code = parse_exit_line(line, handle.run_id)
-                    if parsed_code is not None:
-                        exit_codes_from_log[tkey] = parsed_code
+                # A backend that rewrites log lines reports the exit line it found itself.
+                for tkey, polled in poll.tasks.items():
+                    if polled.wrapper_exit_code is not None:
+                        exit_codes_from_log[tkey] = polled.wrapper_exit_code
                         exit_seen_at.setdefault(tkey, time.monotonic())
 
-            # A backend that rewrites log lines reports the exit line it found itself.
-            for tkey, polled in poll.tasks.items():
-                if polled.wrapper_exit_code is not None:
-                    exit_codes_from_log[tkey] = polled.wrapper_exit_code
-                    exit_seen_at.setdefault(tkey, time.monotonic())
+                if poll.done:
+                    # `--cancel` can end the execution before its signal arrives here.
+                    _raise_if_marked()
+                    break
 
-            if poll.done:
-                break
+                now_mono = time.monotonic()
+                open_tasks = [
+                    k
+                    for k in handle.meta.get("task_keys", [t.key for t in all_tasks])
+                    if (outcome := poll.tasks.get(str(k))) is None or not outcome.done
+                ]
+                # A backend may report its tasks done only together, so a task that printed its
+                # exit line is hung only when no other task is still working.
+                if open_tasks and all(
+                    str(k) in exit_seen_at
+                    and now_mono - exit_seen_at[str(k)] >= watchdog_grace_seconds
+                    for k in open_tasks
+                ):
+                    watchdog_triggered = True
+                    err(
+                        f"burst: watchdog cancelling {handle.execution_id} "
+                        f"(task '{open_tasks[0]}' still open {watchdog_grace_seconds:.0f}s "
+                        f"after exit line)\n"
+                    )
+                    try:
+                        backend.cancel(handle, target_cfg)
+                    except Exception:
+                        pass
+                    break
 
-            now_mono = time.monotonic()
-            open_tasks = [
-                k
-                for k in handle.meta.get("task_keys", [t.key for t in all_tasks])
-                if (outcome := poll.tasks.get(str(k))) is None or not outcome.done
-            ]
-            # A backend may report its tasks done only together, so a task that printed its exit
-            # line is hung only when no other task is still working.
-            if open_tasks and all(
-                str(k) in exit_seen_at
-                and now_mono - exit_seen_at[str(k)] >= watchdog_grace_seconds
-                for k in open_tasks
-            ):
-                watchdog_triggered = True
-                err(
-                    f"burst: watchdog cancelling {handle.execution_id} "
-                    f"(task '{open_tasks[0]}' still open {watchdog_grace_seconds:.0f}s "
-                    f"after exit line)\n"
-                )
-                try:
-                    backend.cancel(handle, target_cfg)
-                except Exception:
-                    pass
-                break
+                reserve = handle.meta.get("reserve_seconds", RUN_RESERVE_SECONDS)
+                limit = task_timeout + float(reserve)
+                if unreadable_polls >= MAX_UNREADABLE_POLLS:
+                    abandoned = (
+                        f"{unreadable_polls} polls in a row could not read the run: "
+                        f"{last_poll_error}"
+                    )
+                elif time.time() - handle.started_at >= limit:
+                    abandoned = f"no result within {limit:.0f}s (task timeout plus reserve)"
+                    if last_poll_error:
+                        abandoned += f"; last backend error: {last_poll_error}"
+                if abandoned:
+                    err(f"burst: giving up on {handle.execution_id}: {abandoned}\n")
+                    try:
+                        backend.cancel(handle, target_cfg)
+                    except Exception as exc:
+                        err(f"burst: warning: failed to cancel: {exc}\n")
+                    break
+                time.sleep(effective_poll_s)
 
-            limit = task_timeout + float(handle.meta.get("reserve_seconds", RUN_RESERVE_SECONDS))
-            if unreadable_polls >= MAX_UNREADABLE_POLLS:
-                abandoned = (
-                    f"{unreadable_polls} polls in a row could not read the run: {last_poll_error}"
-                )
-            elif time.time() - handle.started_at >= limit:
-                abandoned = f"no result within {limit:.0f}s (task timeout plus reserve)"
-                if last_poll_error:
-                    abandoned += f"; last backend error: {last_poll_error}"
+            wall_seconds = round(time.monotonic() - started_wall, 3)
             if abandoned:
-                err(f"burst: giving up on {handle.execution_id}: {abandoned}\n")
-                try:
-                    backend.cancel(handle, target_cfg)
-                except Exception as exc:
-                    err(f"burst: warning: failed to cancel: {exc}\n")
-                break
-            time.sleep(effective_poll_s)
+                # A re-attached run was billed from its start, not from this call's.
+                wall_seconds = round(max(0.0, time.time() - handle.started_at), 3)
 
-        wall_seconds = round(time.monotonic() - started_wall, 3)
-        if abandoned:
-            # A re-attached run was billed from its start, not from this call's.
-            wall_seconds = round(max(0.0, time.time() - handle.started_at), 3)
-
-        try:
-            backend.fetch_artifacts(handle, art_dir, target_cfg)
-        except Exception as exc:
-            err(f"burst: warning: failed to fetch artifacts: {exc}\n")
-        for fetched_log in (art_dir / "log.txt", *art_dir.glob("task-*/log.txt")):
-            strip_progress_lines(fetched_log)
+            try:
+                backend.fetch_artifacts(handle, art_dir, target_cfg)
+            except Exception as exc:
+                err(f"burst: warning: failed to fetch artifacts: {exc}\n")
+            for fetched_log in (art_dir / "log.txt", *art_dir.glob("task-*/log.txt")):
+                strip_progress_lines(fetched_log)
 
         task_keys = [str(k) for k in handle.meta.get("task_keys", [t.key for t in all_tasks])]
         task_dirs = [
@@ -1382,22 +1407,15 @@ def execute_burst(
         trees = [] if custom_definition is not None else [_tested_tree(d) for d in task_dirs]
         for remote_tree in trees:
             if remote_tree and remote_tree != bundle.expected_tree:
+                _settle(
+                    handle,
+                    REMOTE_FAILED_EXIT,
+                    seconds=wall_seconds,
+                    error=f"tree mismatch: runner tested {remote_tree}",
+                )
                 err(
                     f"burst: tree mismatch! expected {bundle.expected_tree}, "
                     f"runner tested {remote_tree}\n"
-                )
-                _record_done(
-                    mode="remote",
-                    exit_code=REMOTE_FAILED_EXIT,
-                    run_started_at=handle.started_at,
-                    workers=0,
-                    cost_usd=_charge(
-                        wall_seconds,
-                        REMOTE_FAILED_EXIT,
-                        last_poll.measured_cost_usd if last_poll is not None else None,
-                    ),
-                    url=handle.url,
-                    error=f"tree mismatch: runner tested {remote_tree}",
                 )
                 return REMOTE_FAILED_EXIT, decision
 
@@ -1463,58 +1481,46 @@ def execute_burst(
             infra_error = "; ".join(f"task {k}: no tree.txt from the runner" for k in unproven)
             err(f"burst: no verdict: {infra_error}\n")
 
-        measured = last_poll.measured_cost_usd if last_poll is not None else None
-        cost_usd = _charge(wall_seconds, final_code, measured)
-        if not abandoned:
-            record_wall_seconds(
-                cache,
-                repo_id,
-                cmd,
-                "remote",
-                wall_seconds,
-                label=run_label,
-                files_count=files_count,
-            )
-        if record_path is not None:
-            _save_remote_record(
-                cache,
-                handle,
-                ckey,
-                finished=True,
-                exit_code=final_code,
-                artifacts_dir=art_dir,
-            )
-        _record_done(
-            mode="remote",
-            exit_code=final_code,
-            run_started_at=handle.started_at,
-            workers=0,
-            cost_usd=cost_usd,
-            url=handle.url,
+        _settle(
+            handle,
+            final_code,
+            seconds=wall_seconds,
             error=infra_error,
+            artifacts=art_dir,
         )
+        if not abandoned:
+            with suppress(OSError):
+                record_wall_seconds(
+                    cache,
+                    repo_id,
+                    cmd,
+                    "remote",
+                    wall_seconds,
+                    label=run_label,
+                    files_count=files_count,
+                )
         return final_code, decision
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-        stage = "lost" if handle is not None else "failed to start"
-        err(f"burst: remote run {stage} on {decision.target_name}: {error}\n")
-        _record_done(
-            mode="remote",
-            exit_code=REMOTE_FAILED_EXIT,
-            run_started_at=handle.started_at if handle is not None else called_at,
-            workers=0,
-            url=handle.url if handle is not None else None,
-            error=error,
-        )
-        return REMOTE_FAILED_EXIT, decision
+    except (Cancelled, Exception) as exc:
+        reason = read_cancel_mark(cache, handle.run_id if handle is not None else run_id)
+        if isinstance(exc, Cancelled) or signals.received or reason is not None:
+            sender = _abandon(CANCELLED_EXIT)
+            err(f"burst: cancelled by operator{_cancel_suffix(reason)}\n")
+            code = CANCELLED_EXIT
+        else:
+            error = f"{type(exc).__name__}: {exc}"
+            stage = "lost" if handle is not None else "failed to start"
+            sender = _abandon(REMOTE_FAILED_EXIT, error=error)
+            err(f"burst: remote run {stage} on {decision.target_name}: {error}\n")
+            code = REMOTE_FAILED_EXIT
+        if sender is not None:
+            wait_for_cancel(sender)
+        return code, decision
     finally:
-        if is_main_thread:
-            if prev_sigint is not None:
-                signal.signal(signal.SIGINT, prev_sigint)
-            if prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            if has_sighup and prev_sighup is not None:
-                signal.signal(signal.SIGHUP, prev_sighup)
+        # `KeyboardInterrupt` off the main thread, `SystemExit`: the execution must not stay open.
+        if handle is not None and not settled:
+            sender = _abandon(REMOTE_FAILED_EXIT, error="burst stopped before the run ended")
+            if sender is not None:
+                wait_for_cancel(sender)
         if remote_note_path is not None:
             unregister_active_run(remote_note_path)
         shutil.rmtree(bundle_dir, ignore_errors=True)
@@ -1524,3 +1530,4 @@ def execute_burst(
                 _publish_artifacts(art_dir, artifacts_out)
             except OSError as exc:
                 err(f"burst: warning: failed to copy artifacts to {artifacts_out}: {exc}\n")
+        signals.restore()

@@ -24,6 +24,9 @@ from dop_burst.plugin import (
     build_wrapper_script,
 )
 
+# Room for the wrapper to end the command, within the 10 seconds a caller grants a cancel.
+CANCEL_WAIT_SECONDS = 7.0
+
 
 class IsolatedDirBackend:
     """Runs bundled tasks in a fresh isolated directory on the local machine."""
@@ -234,7 +237,8 @@ class IsolatedDirBackend:
                 pass
         if proc is not None:
             try:
-                proc.wait(timeout=2.0)
+                # the wrapper ends the command before it exits
+                proc.wait(timeout=CANCEL_WAIT_SECONDS)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(pid, signal.SIGKILL)

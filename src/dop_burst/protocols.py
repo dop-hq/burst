@@ -158,6 +158,10 @@ class BurstBackend(Protocol):
     def start(self, req: BurstJobRequest) -> BurstHandle:
         """Start a remote execution and return its persistent handle.
 
+        A cancel signal does not break off `start`: the core cancels the returned handle.
+        A provider CLI that launches the execution runs in a session of its own, so that a
+        signal to the caller's process group leaves it to report the execution.
+
         Args:
             req: Bundled workspace, task list, and target options.
 
@@ -205,6 +209,11 @@ class BurstBackend(Protocol):
         target_config: Mapping[str, Any],
     ) -> None:
         """Cancel an in-flight remote execution so billing stops promptly.
+
+        The command stops running and writes no more.
+        The request leaves this machine at once: the caller of `dop-burst` kills it 10 seconds
+        after its signal, and the core waits 8 seconds at most for this call, which runs on a
+        thread of its own.
 
         Args:
             handle: Handle of the running execution.

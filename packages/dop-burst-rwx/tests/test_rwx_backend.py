@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -572,3 +573,49 @@ def test_unreadable_results_are_reported_as_such(
 
     assert not poll.done
     assert told in str(poll.poll_error)
+
+
+def test_rwx_launch_and_cancel_survive_a_signal_to_the_callers_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller signals and then kills the whole group; the `rwx` calls must get through."""
+    seen = tmp_path / "seen"
+    fake = tmp_path / "rwx"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        f"with open({str(seen)!r}, 'a') as fh:\n"
+        "    fh.write(f'{sys.argv[1]} {os.getpgrp()}\\n')\n"
+        "if sys.argv[1] == 'run':\n"
+        "    print(json.dumps({'RunID': 'r1'}))\n"
+        "else:\n"
+        "    time.sleep(1.0)\n"
+        f"    open({str(tmp_path / 'cancelled')!r}, 'w').close()\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    monkeypatch.setattr(rwx_backend, "CANCEL_WAIT_SECONDS", 0.3)
+    backend = RwxBurstBackend()
+    cfg = {"rwx_bin": str(fake), "cwd": str(repo)}
+    handle = backend.start(
+        BurstJobRequest(
+            run_id="own-group",
+            title="own group",
+            bundle=create_workspace_bundle(repo, tmp_path / "bundle"),
+            tasks=[TaskSpec(cmd=["true"])],
+            target_config=cfg,
+        )
+    )
+
+    started = time.monotonic()
+    backend.cancel(handle, cfg)
+
+    assert time.monotonic() - started < 0.9
+    groups = [int(line.split()[1]) for line in seen.read_text().splitlines()]
+    assert len(groups) == 2 and os.getpgrp() not in groups
+    deadline = time.monotonic() + 5.0
+    while not (tmp_path / "cancelled").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (tmp_path / "cancelled").exists()

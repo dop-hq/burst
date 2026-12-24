@@ -15,6 +15,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 - **Breaking:** the exit line reads `burst: exit=<code> run=<run id> (body ended, …)`, only the line with the run's own id counts, and `parse_exit_line` takes that id as a second argument (`CONTRACT_VERSION = "1.3"`). An adapter's wrapper writes `BurstJobRequest.run_id` into the line. Rebuild `gcp` and `gcp-spot` runner images with `--sync-image`; an older image prints a line that counts for nothing, so its watchdog stays idle.
 - A remote run writes its live log into its run directory and copies the artifacts to `--artifacts-out` when it ends.
+- `CONTRACT_VERSION` `1.3` also covers cancellation: `cancel` of a backend has to stop the command and send its request at once, and the `cancel` contract check fails a command that still writes afterwards. An adapter whose runner is not on the test host's filesystem cannot run that check.
 
 ### Fixed
 
@@ -25,6 +26,11 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - A remote run ends with `78` after 10 unreadable polls in a row, or 30 minutes past its task timeout, instead of polling forever.
 - A command that exceeds its limit ends with `124` and keeps its artifacts on Cloud Run and RWX.
 - A closed `stdout` or `stderr` no longer blocks a local run or abandons a remote one.
+- `Ctrl-C`, `SIGTERM`, `SIGHUP` and `--cancel` end the whole process group of a local run with exit `79` and a history entry before its slots are free; a signal while waiting for a slot exits `79` instead of `76`.
+- Every ending of a started remote run books its cost and closes its record: cancelled, lost and tree mismatch included. A lost execution is cancelled, and the same call starts a new one.
+- A signal during `start` cancels the execution it launches, and a hanging poll or download no longer delays the remote cancel.
+- Cancel on `isolated` ends the command, not only the wrapper around it. On RWX, `rwx run` and `rwx cancel` survive a signal to the caller's process group. Run `--sync-image` to put the new wrapper into a GCP runner image.
+- The `dop flow` recipe calls `exec dop-burst`, so the caller signals `dop-burst` itself.
 - A remote run that is cancelled or ends in a tree mismatch is booked in the cost ledger, so it counts against the limits.
 - A progress line of up to 32,000 characters is read, so a run that names several red tests keeps its live entry current. A longer one is dropped and never lands in the log.
 - A task beside another on RWX reports its progress: its `burst: progress=` lines keep their form where the log prefixes lines with the task key. `PROGRESS_PREFIX` is part of `dop_burst.plugin`.

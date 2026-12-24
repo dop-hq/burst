@@ -24,7 +24,7 @@ The pre-flight spend check comparing `spent + in_flight_usd + estimated_cost_usd
 A limit of `0` or an unreadable external billing response blocks remote execution fail-closed and keeps the run local.
 
 **Ledger**:
-The append-only local spend log at `~/.cache/dop/burst/cost.jsonl`, updated under an exclusive file lock after every completed remote run.
+The append-only local spend log at `~/.cache/dop/burst/cost.jsonl`, updated under an exclusive file lock after every ending of a started remote run.
 
 **In-flight cost**:
 The sum of `estimated_cost_usd` across currently live remote runs in `~/.cache/dop/burst/runs/`, counted by the cost brake so parallel lanes never race past a budget.

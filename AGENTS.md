@@ -5,6 +5,6 @@
 - **Language:** write code comments, docstrings, docs, ADRs, and commit messages in English.
 - **Present tense:** describe `dop-burst` as it behaves now, named by what it does; record history, rationale, and migration notes in commit bodies, ADRs, and `CHANGELOG.md`.
 - **Plugin boundary:** backend distributions under `packages/` import `dop-burst` exclusively through `dop_burst.plugin`; core modules under `src/dop_burst/` import zero backend packages.
-- **Hermetic tests:** read shipped repo files via `tracked()` in `tests/tracked_files.py` and keep policy, cache, and billing state isolated inside `tmp_path` (`tests/conftest.py`).
+- **Hermetic tests:** read shipped repo files via `tracked()` in `tests/tracked_files.py` and keep policy, cache, and billing state isolated inside `tmp_path` (`conftest.py`).
 - **Docs:** when changing behaviour, CLI flags, policy keys, or `dop_burst.plugin` exports, follow [docs/contributing/documentation.md](docs/contributing/documentation.md) in the same commit.
 - **Checks and commits:** run `uv run pytest -q && uv run ruff check src tests packages && uv run mypy && uv run --group docs zensical build --strict` and format commits per [CONTRIBUTING.md](CONTRIBUTING.md).

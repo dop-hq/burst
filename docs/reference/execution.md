@@ -49,6 +49,7 @@ Every remote task executes inside the `dop-burst` wrapper (`wrapper.py` or `defi
 - `CI` is unset unless explicitly present in `task.env` so test runners behave identically to local runs.
 - `DOP_BURST_DEDICATED=1` and `DOP_BURST_ARTIFACTS` are exported for the command.
 - `DOP_BURST_MARK` carries a unique per-attempt token inherited by every child process, including detached browser sessions.
+- A `SIGTERM` to the Python wrapper while the command runs ends the command's process group and every marked process, and the wrapper exits without a verdict.
 - When the command ends (or hits `timeout_seconds`, exit `124`), the wrapper scans `/proc/[0-9]*/environ` for `DOP_BURST_MARK`, terminates surviving processes (`SIGTERM`, 2-second grace, `SIGKILL`), writes `run.json`, and prints `burst: exit=<code> run=<run id> (body ended, <k> processes left...)` on a line of its own.
 - Only an exit line that carries the run id of this run counts, so a command that prints another run's log starts no watchdog and sets no verdict.
 - Locally, `runner.py` starts a 30-second watchdog timer when the exit line appears in the live log, or when the backend reports it as `wrapper_exit_code`, and calls `backend.cancel()` if the remote task stays open past the grace window.
@@ -72,11 +73,26 @@ A command that exceeds its own limit exits `124` with its artifacts, because the
 When the reader of `stdout` or `stderr` goes away, as in `dop-burst -- cmd | head -1`, `dop-burst` discards further echo and carries on.
 The command's output is still drained into the log, a remote run is polled to its end, and the exit code stays the command's.
 
-## Crash re-attachment and cancellation
+## Crash re-attachment
 
 Right after `backend.start()` returns, `runner.py` saves `BurstHandle` and a content key (`sha256` of `expected_tree` plus `tasks`) under `~/.cache/dop/burst/remote-records/<run-id>.json`.
-A restarted call over the exact same workspace and tasks within 60 minutes re-attaches to the unfinished execution instead of paying for a second run.
-Receiving `SIGINT`, `SIGTERM`, or `SIGHUP` invokes `backend.cancel()` immediately and exits `79` so killed local shells never leave remote runners billing.
+Every ending of the run closes that record: a verdict, a cancel, a tree mismatch, a run given up, and a run `dop-burst` itself fails on, whose execution it cancels.
+Every ending also books the cost in the ledger, from the provider's measurement or else from the estimate for the time since the start.
+A record stays open only when `dop-burst` is killed outright, and a call over the exact same workspace and tasks within 60 minutes then re-attaches to that execution instead of paying for a second run.
+After a cancel or a tree mismatch the same call starts a new execution.
+
+## Cancellation
+
+`SIGINT`, `SIGTERM`, `SIGHUP`, and `--cancel` end a run with `79` and a line in the run history.
+A signal the process was started to ignore, as under `nohup`, stays ignored.
+
+- **Waiting for slots:** the run leaves the queue without starting the command.
+- **Local run:** the command's whole process group gets `SIGTERM` and after 5 seconds `SIGKILL`, and the slots are released once it is gone.
+- **Before `start`:** nothing is launched.
+- **During `start`:** `dop-burst` waits for `start` to return and cancels the execution it names.
+- **Remote run:** `backend.cancel()` is sent at once, also while a poll or a download hangs, and `dop-burst` waits 8 seconds at most for it.
+
+A caller that signals a run and kills it 10 seconds later, as `dop flow` does, has to signal `dop-burst` itself: a shell in front of it needs `exec` ([Recipe](../recipes/dop-flow-gates.md)).
 
 ## Split tasks and `dop flow` cost export
 
@@ -104,6 +120,6 @@ A nested `dop-burst` call passes its progress on to the run around it.
 | `0` | command (and every split task) exited `0` and, without `--definition`, verified `tree.txt` |
 | `<n>` | command exited with non-zero status `<n>` (red test or build failure) |
 | `78` | infrastructure, auth, missing-artifact, or `tree.txt` mismatch error (`REMOTE_FAILED_EXIT`) |
-| `79` | cancelled by operator signal (`SIGINT`, `SIGTERM`, `SIGHUP`) (`CANCELLED_EXIT`) |
+| `79` | cancelled by operator (`SIGINT`, `SIGTERM`, `SIGHUP`, `--cancel`) (`CANCELLED_EXIT`) |
 | `124` | task exceeded its configured timeout (`TIMEOUT_EXIT`) |
 | `2` | invalid CLI arguments or unknown target |

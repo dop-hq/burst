@@ -337,6 +337,34 @@ def cleanup_marked(mark: str, grace: float = 2.0) -> list[str]:
     return names
 
 
+def group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def end_group(proc: subprocess.Popen, grace: float = 2.0) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        proc.terminate()
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        proc.poll()  # an unreaped leader would keep the group alive
+        if not group_exists(proc.pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
+    proc.wait(timeout=2.0)
+
+
 def safe_extract(archive: Path, dest: Path) -> None:
     dest_resolved = dest.resolve()
     with tarfile.open(archive, "r:gz") as tar:
@@ -456,6 +484,13 @@ def run_task(
     if on_flush is not None:
         t_flush.start()
 
+    # A cancel reaches this process only; the command leads a session of its own.
+    cancelled = threading.Event()
+    on_main = threading.current_thread() is threading.main_thread()
+    previous = signal.getsignal(signal.SIGTERM) or signal.SIG_DFL
+    if on_main:
+        signal.signal(signal.SIGTERM, lambda *_: cancelled.set())
+
     try:
         with log_path.open("a", encoding="utf-8", buffering=1) as lf:
             proc = subprocess.Popen(
@@ -483,23 +518,24 @@ def run_task(
 
             t_pump = threading.Thread(target=_pump, daemon=True)
             t_pump.start()
-            try:
-                exit_code = proc.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
+            deadline = started + timeout_seconds
+            while proc.poll() is None and not cancelled.is_set() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if cancelled.is_set():
+                end_group(proc)
+                cleanup_marked(mark)
+                t_pump.join(timeout=3.0)
+                # A cancelled command has no verdict, so none is written.
+                raise SystemExit(128 + signal.SIGTERM)
+            if proc.poll() is None:
                 exit_code = TIMEOUT_EXIT
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except OSError:
-                        proc.kill()
-                    proc.wait(timeout=2.0)
+                end_group(proc)
+            else:
+                exit_code = proc.returncode
             leftovers = cleanup_marked(mark)
+            # The command is over, so `SIGTERM` may end a wrapper that hangs from here on.
+            if on_main:
+                signal.signal(signal.SIGTERM, previous)
             t_pump.join(timeout=3.0)
             if proc.stdout:
                 try:
@@ -513,6 +549,8 @@ def run_task(
             sys.stdout.write(f"{start}{line}\\n")
             sys.stdout.flush()
     finally:
+        if on_main:
+            signal.signal(signal.SIGTERM, previous)
         stop_flush.set()
         if on_flush is not None:
             t_flush.join(timeout=2.0)
