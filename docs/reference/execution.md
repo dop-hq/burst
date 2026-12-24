@@ -58,11 +58,20 @@ Every remote task executes inside the `dop-burst` wrapper (`wrapper.py` or `defi
 - `DOP_BURST_DEDICATED=1` and `DOP_BURST_ARTIFACTS` are exported for the command.
 - `DOP_BURST_MARK` carries a unique per-attempt token inherited by every child process, including detached browser sessions.
 - A `SIGTERM` to the Python wrapper while the command runs ends the command's process group and every marked process, and the wrapper exits without a verdict.
-- When the command ends (or hits `timeout_seconds`, exit `124`), the wrapper scans `/proc/[0-9]*/environ` for `DOP_BURST_MARK`, terminates surviving processes (`SIGTERM`, 2-second grace, `SIGKILL`), writes `run.json`, and prints `burst: exit=<code> run=<run id> (body ended, <k> processes left...)` on a line of its own.
+- When the command ends (or hits `timeout_seconds`, exit `124`), the wrapper scans `/proc/[0-9]*/environ` for `DOP_BURST_MARK`, terminates surviving processes (`SIGTERM`, 2-second grace, `SIGKILL`), and prints `burst: exit=<code> run=<run id> (body ended, <k> processes left...)` on a line of its own.
+- A process that dropped the mark can still hold the output open, so the wrapper prints the exit line first, reads on for 2 seconds at most, and then writes `run.json`.
 - Only an exit line that carries the run id of this run counts, so a command that prints another run's log starts no watchdog and sets no verdict.
 - Locally, `runner.py` starts a 30-second watchdog timer when the exit line appears in the live log, or when the backend reports it as `wrapper_exit_code`, and calls `backend.cancel()` if the remote task stays open past the grace window.
 - In a run with several tasks the watchdog waits until every open task has printed its exit line, so a short task never ends a longer one.
 - A run without a verdict (`78`) records which task gave none, and why, as `error`.
+
+## End of a local command
+
+A local run ends with its command and returns the command's exit code.
+A process the command left behind can hold `stdout` open, as a dev server or a build daemon does.
+`dop-burst` reads such output for 2 seconds more, then closes the pipe and releases the slots.
+The process keeps running, and its next write to that pipe fails.
+A cancel during those 2 seconds ends it and returns `79`.
 
 ## Deadlines and unreadable polls
 

@@ -112,3 +112,44 @@ def test_cancel_ends_a_process_the_command_detached(tmp_path: Path) -> None:
 
     stat = Path(f"/proc/{pid_file.read_text()}/stat")
     assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+
+
+def test_the_watchdog_ends_a_task_whose_output_an_unmarked_process_holds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@local"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run([*git, *args], cwd=repo, check=True)
+    pid_file = tmp_path / "pid"
+    # an empty environment drops the mark, so the clean-up cannot find the process
+    command = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen(['/bin/sleep', '30'], env={}, start_new_session=True); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        "print('body'); sys.exit(3)"
+    )
+    policy = BurstPolicy(
+        targets={"iso": TargetPolicy(backend="isolated")},
+        routes={"default": BurstRoute(mode="always", prefer=["iso"])},
+    )
+    try:
+        code, _ = execute_burst(
+            cmd=[sys.executable, "-c", command],
+            cwd=repo,
+            policy=policy,
+            cache_dir=tmp_path / "cache",
+            backend_loader=lambda _: IsolatedDirBackend(),
+            poll_interval_seconds=0.05,
+            watchdog_grace_seconds=0.3,
+        )
+    finally:
+        if pid_file.is_file():
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    assert code == 3
+    printed = capsys.readouterr()
+    assert "watchdog cancelling" in printed.err
+    assert printed.out.index("body") < printed.out.index("burst: exit=3 run=")

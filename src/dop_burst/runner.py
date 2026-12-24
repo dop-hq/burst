@@ -97,7 +97,13 @@ from dop_burst.slots import (
     write_cancel_mark,
     write_push_mark,
 )
-from dop_burst.wrapper import in_directory, parse_exit_line, spawn_exit_code
+from dop_burst.wrapper import (
+    OUTPUT_GRACE_SECONDS,
+    OutputPump,
+    in_directory,
+    parse_exit_line,
+    spawn_exit_code,
+)
 
 # The run a command was started by, and the call all runs of one group belong to
 RUN_ID_ENV = "DOP_BURST_RUN_ID"
@@ -762,18 +768,16 @@ def _run_local_with_cancel(
     def _cancel_requested() -> bool:
         return signals.received or read_cancel_mark(cache_dir, run_id) is not None
 
-    def _pump(proc: subprocess.Popen[bytes]) -> None:
-        assert proc.stdout is not None
-        progress = ProgressFilter(on_progress)
-        with log_path.open("a", encoding="utf-8", buffering=1) as lf:
-            for raw in iter(proc.stdout.readline, b""):
-                text = progress.feed(raw.decode("utf-8", errors="replace"))
-                if not text:
-                    continue
-                lf.write(text)
-                lf.flush()
-                if not quiet:
-                    _write_std("stdout", text)
+    progress = ProgressFilter(on_progress)
+
+    def _write(chunk: str) -> None:
+        text = progress.feed(chunk)
+        if not text:
+            return
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(text)
+        if not quiet:
+            _write_std("stdout", text)
 
     mark = command_mark(run_id)
     cancelled = _cancel_requested()
@@ -797,11 +801,15 @@ def _run_local_with_cancel(
                 lf.write(msg)
             err(msg)
             return code
+        assert proc.stdout is not None
+        pump = OutputPump(proc.stdout, _write)
         try:
-            pump_thread = threading.Thread(target=_pump, args=(proc,), daemon=True)
-            pump_thread.start()
-            # The run lasts as long as anything holds the output open, and so does its cancel.
-            while proc.poll() is None or pump_thread.is_alive():
+            pump.start()
+            # The run lasts as long as its command, plus a grace period for output that a
+            # process left behind holds open. A cancel counts until then.
+            while proc.poll() is None or pump.is_alive():
+                if proc.poll() is not None:
+                    pump.command_ended(OUTPUT_GRACE_SECONDS)
                 if _cancel_requested():
                     cancelled = True
                     break
@@ -809,11 +817,8 @@ def _run_local_with_cancel(
         finally:
             if cancelled or proc.poll() is None:
                 end_command(proc, mark)
-        pump_thread.join(timeout=3.0)
-        # Closing blocks while the pump still reads, as when a detached child holds the pipe.
-        if proc.stdout is not None and not pump_thread.is_alive():
-            with suppress(OSError):
-                proc.stdout.close()
+        pump.command_ended(OUTPUT_GRACE_SECONDS)
+        pump.join(timeout=OUTPUT_GRACE_SECONDS + 1.0)
         returncode = int(proc.returncode or 0)
 
     if cancelled:

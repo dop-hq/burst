@@ -31,6 +31,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 - Parallel runs that together exceed a limit no longer all start remotely: the cost brake checks and registers a run under one lock.
 - A run that loses the free slot it saw decides its route once more instead of only waiting.
 - A split run on `gcp` is estimated at the largest task size, which every task starts with, and a `--definition` run on RWX at the tasks and runner sizes of its file.
+- A run ends when its command ends, also while a process left behind holds `stdout` open: a local run releases its slots 2 seconds later, and the wrapper prints the exit line before it waits for more output. Rebuild `gcp` and `gcp-spot` runner images with `--sync-image` to apply this there.
 - A token in the `origin` URL stays out of the RWX definition and of the `allowed_origins` rejection message.
 - **Breaking:** RWX without a definition file exits `78` when neither `options.repository` nor `origin` names a network remote, instead of cloning a placeholder repository.
 - `--setup` writes no policy file, so it cannot hide the one in force; it prints the snippet to merge. `--setup` and `--sync-image` without a target say what is missing.

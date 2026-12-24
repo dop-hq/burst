@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import codecs
 import errno
+import fcntl
+import inspect
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from dop_burst.protocols import TIMEOUT_EXIT
 
@@ -23,6 +29,8 @@ MARK_ENV = "DOP_BURST_MARK"
 ARTIFACTS_ENV = "DOP_BURST_ARTIFACTS"
 DEDICATED_ENV = "DOP_BURST_DEDICATED"
 EXIT_LINE_PREFIX = "burst: exit="
+# How long output is still read after a command ended while another process holds it open
+OUTPUT_GRACE_SECONDS = 2.0
 
 _EXIT_LINE_RE = re.compile(r"^burst: exit=(-?\d+) run=(\S+) \(body ended, \d+ processes left")
 
@@ -35,6 +43,67 @@ class WrappedTaskResult:
     duration_seconds: float
     leftover_processes: list[str]
     exit_line: str
+
+
+class OutputPump(threading.Thread):
+    """Pass the output of a command to `sink` on a thread of its own.
+
+    The thread ends with the output. A process that outlives the command can hold the output
+    open, so after `command_ended()` it ends `grace` seconds later at the latest, once it has
+    read what the pipe holds. It closes the pipe itself: closing it from another thread blocks
+    as long as this one reads.
+    """
+
+    def __init__(self, stream: IO[bytes], sink: Callable[[str], None]) -> None:
+        super().__init__(daemon=True)
+        self.caught_up = threading.Event()
+        self._stream = stream
+        self._sink = sink
+        self._deadline: float | None = None
+
+    def command_ended(self, grace: float) -> None:
+        """Start the grace period; `caught_up` is set once the pipe has nothing left to read."""
+        if self._deadline is None:
+            self._deadline = time.monotonic() + grace
+
+    def run(self) -> None:
+        fd = self._stream.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        # what the pipe held when the grace period ran out; None before that
+        left: int | None = None
+        try:
+            while True:
+                # read before polling, so an empty pipe seen here is one the command left
+                deadline = self._deadline
+                expired = deadline is not None and time.monotonic() >= deadline
+                ready = bool(poller.poll(0 if expired else 50))
+                if deadline is not None and not ready:
+                    self.caught_up.set()
+                if expired:
+                    # Only that much is still read, however often another process writes.
+                    if left is None:
+                        pending = fcntl.ioctl(fd, termios.FIONREAD, bytes(4))
+                        left = int.from_bytes(pending, sys.byteorder)
+                    if not ready or left <= 0:
+                        break
+                if not ready:
+                    continue
+                chunk = os.read(fd, 65536 if left is None else min(left, 65536))
+                if not chunk:
+                    break
+                if left is not None:
+                    left -= len(chunk)
+                text = decoder.decode(chunk)
+                if text:
+                    self._sink(text)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                self._sink(tail)
+            self._stream.close()
+        finally:
+            self.caught_up.set()
 
 
 def format_exit_line(code: int, leftover_names: list[str], run_id: str) -> str:
@@ -191,6 +260,21 @@ def run_wrapped_task(
     try:
         with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
             open_line = False
+            writing = threading.Lock()
+
+            def _write(text: str) -> None:
+                nonlocal open_line
+                with writing:
+                    if log_fh.closed:
+                        return
+                    open_line = not text.endswith("\n")
+                    log_fh.write(text)
+                    log_fh.flush()
+                    if echo_stdout:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
+
+            pump: OutputPump | None = None
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -206,26 +290,11 @@ def run_wrapped_task(
                 if code is None:
                     raise
                 exit_code = code
-                text = f"burst: cannot run {cmd[0]}: {exc.strerror}\n"
-                log_fh.write(text)
-                if echo_stdout:
-                    sys.stdout.write(text)
+                _write(f"burst: cannot run {cmd[0]}: {exc.strerror}\n")
             else:
-
-                def _pump() -> None:
-                    nonlocal open_line
-                    assert proc.stdout is not None
-                    for raw_line in iter(proc.stdout.readline, b""):
-                        text = raw_line.decode("utf-8", errors="replace")
-                        open_line = not text.endswith("\n")
-                        log_fh.write(text)
-                        log_fh.flush()
-                        if echo_stdout:
-                            sys.stdout.write(text)
-                            sys.stdout.flush()
-
-                pump_thread = threading.Thread(target=_pump, daemon=True)
-                pump_thread.start()
+                assert proc.stdout is not None
+                pump = OutputPump(proc.stdout, _write)
+                pump.start()
 
                 try:
                     exit_code = proc.wait(timeout=timeout_seconds)
@@ -244,24 +313,24 @@ def run_wrapped_task(
                             proc.kill()
                         proc.wait(timeout=2.0)
 
-                # Kill marked orphans BEFORE joining pump_thread so detached children holding
-                # the stdout pipe open cannot hang the pump indefinitely.
                 leftovers = cleanup_marked_processes(mark)
-                pump_thread.join(timeout=3.0)
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
+                # The exit line follows the output of the command and precedes the wait for more,
+                # which a process that dropped the mark can draw out.
+                pump.command_ended(OUTPUT_GRACE_SECONDS)
+                pump.caught_up.wait(timeout=1.0)
 
             line = format_exit_line(exit_code, leftovers, run_id)
-            # The exit line starts on a line of its own, whatever the command printed last.
-            start = "\n" if open_line else ""
-            log_fh.write(f"{start}{line}\n")
-            log_fh.flush()
-            if echo_stdout:
-                sys.stdout.write(f"{start}{line}\n")
-                sys.stdout.flush()
+            with writing:
+                # The exit line starts on a line of its own, whatever the command printed last.
+                start = "\n" if open_line else ""
+                open_line = False
+                log_fh.write(f"{start}{line}\n")
+                log_fh.flush()
+                if echo_stdout:
+                    sys.stdout.write(f"{start}{line}\n")
+                    sys.stdout.flush()
+            if pump is not None:
+                pump.join(timeout=OUTPUT_GRACE_SECONDS + 1.0)
     finally:
         stop_flush.set()
         if on_log_flush is not None:
@@ -306,25 +375,33 @@ def build_wrapper_script() -> str:
 """Standalone dop-burst runner helper (Python 3 stdlib only)."""
 from __future__ import annotations
 
+import codecs
 import errno
+import fcntl
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tarfile
+import termios
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import IO
 
 MARK_ENV = "DOP_BURST_MARK"
 ARTIFACTS_ENV = "DOP_BURST_ARTIFACTS"
 DEDICATED_ENV = "DOP_BURST_DEDICATED"
 EXIT_LINE_PREFIX = "burst: exit="
 TIMEOUT_EXIT = 124
+OUTPUT_GRACE_SECONDS = 2.0
 
+''' + inspect.getsource(OutputPump) + '''
 
 def format_exit_line(code: int, names: list[str], run_id: str) -> str:
     unique = list(dict.fromkeys(names))
@@ -558,6 +635,20 @@ def run_task(
     try:
         with log_path.open("a", encoding="utf-8", buffering=1) as lf:
             open_line = False
+            writing = threading.Lock()
+
+            def _write(text: str) -> None:
+                nonlocal open_line
+                with writing:
+                    if lf.closed:
+                        return
+                    open_line = not text.endswith("\\n")
+                    lf.write(text)
+                    lf.flush()
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+
+            pump: OutputPump | None = None
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -573,24 +664,11 @@ def run_task(
                 if code is None:
                     raise
                 exit_code = code
-                text = f"burst: cannot run {cmd[0]}: {exc.strerror}\\n"
-                lf.write(text)
-                sys.stdout.write(text)
+                _write(f"burst: cannot run {cmd[0]}: {exc.strerror}\\n")
             else:
-
-                def _pump() -> None:
-                    nonlocal open_line
-                    assert proc.stdout is not None
-                    for raw in iter(proc.stdout.readline, b""):
-                        text = raw.decode("utf-8", errors="replace")
-                        open_line = not text.endswith("\\n")
-                        lf.write(text)
-                        lf.flush()
-                        sys.stdout.write(text)
-                        sys.stdout.flush()
-
-                t_pump = threading.Thread(target=_pump, daemon=True)
-                t_pump.start()
+                assert proc.stdout is not None
+                pump = OutputPump(proc.stdout, _write)
+                pump.start()
                 deadline = started + timeout_seconds
                 while proc.poll() is None and not cancelled.is_set():
                     if time.monotonic() >= deadline:
@@ -599,7 +677,8 @@ def run_task(
                 if cancelled.is_set():
                     end_group(proc)
                     cleanup_marked(mark)
-                    t_pump.join(timeout=3.0)
+                    pump.command_ended(OUTPUT_GRACE_SECONDS)
+                    pump.join(timeout=OUTPUT_GRACE_SECONDS + 1.0)
                     # A cancelled command has no verdict, so none is written.
                     raise SystemExit(128 + signal.SIGTERM)
                 if proc.poll() is None:
@@ -611,19 +690,21 @@ def run_task(
                 # The command is over, so `SIGTERM` may end a wrapper that hangs from here on.
                 if on_main:
                     signal.signal(signal.SIGTERM, previous)
-                t_pump.join(timeout=3.0)
-                if proc.stdout:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
+                # The exit line follows the output of the command and precedes the wait for more,
+                # which a process that dropped the mark can draw out.
+                pump.command_ended(OUTPUT_GRACE_SECONDS)
+                pump.caught_up.wait(timeout=1.0)
 
             line = format_exit_line(exit_code, leftovers, run_id)
-            start = "\\n" if open_line else ""
-            lf.write(f"{start}{line}\\n")
-            lf.flush()
-            sys.stdout.write(f"{start}{line}\\n")
-            sys.stdout.flush()
+            with writing:
+                start = "\\n" if open_line else ""
+                open_line = False
+                lf.write(f"{start}{line}\\n")
+                lf.flush()
+                sys.stdout.write(f"{start}{line}\\n")
+                sys.stdout.flush()
+            if pump is not None:
+                pump.join(timeout=OUTPUT_GRACE_SECONDS + 1.0)
     finally:
         if on_main:
             signal.signal(signal.SIGTERM, previous)
