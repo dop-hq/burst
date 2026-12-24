@@ -971,6 +971,7 @@ def execute_burst(
                 unregister_active_run(local_note_path)
 
     assert decision.target_name is not None
+    target_name = decision.target_name
     assert decision.target_policy is not None
     tpol = decision.target_policy
     backend = backend_loader(tpol.backend)
@@ -1157,6 +1158,36 @@ def execute_burst(
         last_poll = None
         started_wall = time.monotonic()
 
+        def _charge(seconds: float, exit_code: int, measured: float | None = None) -> float:
+            cost = (
+                measured
+                if measured is not None
+                else backend.estimate_cost_usd(all_tasks, seconds, tpol.options)
+            )
+            record_cost(
+                cache,
+                CostEntry(
+                    timestamp=datetime.now(UTC).isoformat(),
+                    run_id=handle.run_id,
+                    target=target_name,
+                    backend=tpol.backend,
+                    cost_usd=round(cost, 6),
+                    duration_seconds=seconds,
+                    cpus=cpus,
+                    memory_gib=mem,
+                    exit_code=exit_code,
+                ),
+            )
+            write_exec_meta(
+                cost_usd=cost,
+                backend=tpol.backend,
+                target=target_name,
+                run_id=handle.run_id,
+                duration_seconds=seconds,
+                env=e,
+            )
+            return cost
+
         while True:
             mark_reason = read_cancel_mark(cache, handle.run_id)
             if mark_reason is not None and not cancelled:
@@ -1170,11 +1201,14 @@ def execute_burst(
             if cancelled:
                 suffix = f": {cancel_reason_text}" if cancel_reason_text else ""
                 err(f"burst: cancelled by operator{suffix}\n")
+                # The hardware ran until now, so the limits must see it.
+                seconds = round(max(0.0, time.time() - handle.started_at), 3)
                 _record_done(
                     mode="remote",
                     exit_code=CANCELLED_EXIT,
                     run_started_at=handle.started_at,
                     workers=0,
+                    cost_usd=_charge(seconds, CANCELLED_EXIT),
                     url=handle.url,
                 )
                 return CANCELLED_EXIT, decision
@@ -1254,6 +1288,11 @@ def execute_burst(
                         exit_code=REMOTE_FAILED_EXIT,
                         run_started_at=handle.started_at,
                         workers=0,
+                        cost_usd=_charge(
+                            wall_seconds,
+                            REMOTE_FAILED_EXIT,
+                            last_poll.measured_cost_usd if last_poll is not None else None,
+                        ),
                         url=handle.url,
                         error=f"tree mismatch: runner tested {remote_tree}",
                     )
@@ -1307,33 +1346,8 @@ def execute_burst(
                 infra_error = "; ".join(reasons)
                 err(f"burst: no verdict: {infra_error}\n")
 
-        measured_cost = (
-            last_poll.measured_cost_usd
-            if last_poll is not None and last_poll.measured_cost_usd is not None
-            else backend.estimate_cost_usd(all_tasks, wall_seconds, tpol.options)
-        )
-        record_cost(
-            cache,
-            CostEntry(
-                timestamp=datetime.now(UTC).isoformat(),
-                run_id=handle.run_id,
-                target=decision.target_name,
-                backend=tpol.backend,
-                cost_usd=round(measured_cost, 6),
-                duration_seconds=wall_seconds,
-                cpus=cpus,
-                memory_gib=mem,
-                exit_code=final_code,
-            ),
-        )
-        write_exec_meta(
-            cost_usd=measured_cost,
-            backend=tpol.backend,
-            target=decision.target_name,
-            run_id=handle.run_id,
-            duration_seconds=wall_seconds,
-            env=e,
-        )
+        measured = last_poll.measured_cost_usd if last_poll is not None else None
+        cost_usd = _charge(wall_seconds, final_code, measured)
         record_wall_seconds(
             cache,
             repo_id,
@@ -1357,7 +1371,7 @@ def execute_burst(
             exit_code=final_code,
             run_started_at=handle.started_at,
             workers=0,
-            cost_usd=measured_cost,
+            cost_usd=cost_usd,
             url=handle.url,
             error=infra_error,
         )

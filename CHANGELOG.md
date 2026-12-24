@@ -8,6 +8,7 @@ During `0.x`, minor versions may break the `burst:` policy schema, cache layout,
 
 ### Fixed
 
+- A remote run that is cancelled or ends in a tree mismatch is booked in the cost ledger, so it counts against the limits.
 - A progress line of up to 32,000 characters is read, so a run that names several red tests keeps its live entry current. A longer one is dropped and never lands in the log.
 - A task beside another on RWX reports its progress: its `burst: progress=` lines keep their form where the log prefixes lines with the task key. `PROGRESS_PREFIX` is part of `dop_burst.plugin`.
 - A remote run with a `--label` is titled `<label> · <branch> @ <sha>` instead of by the head of its command.
